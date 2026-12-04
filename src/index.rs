@@ -1,0 +1,374 @@
+//! In-memory file name index: one entry per file/dir, names in byte arenas, parents by id.
+
+use memchr::memmem::Finder;
+use rayon::prelude::*;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const NO_PARENT: u32 = u32::MAX;
+const MAGIC: &[u8] = b"EVLIDX01";
+const ENTRY_BYTES: usize = 17;
+
+/// File systems that get indexed. `fuseblk` is how ntfs-3g mounts NTFS.
+const FS_TYPES: &[&str] = &[
+    "ext2", "ext3", "ext4", "ntfs", "ntfs3", "fuseblk", "vfat", "msdos", "exfat", "btrfs", "xfs",
+    "f2fs",
+];
+
+#[derive(Clone, Copy)]
+struct Entry {
+    parent: u32,
+    name: u32,
+    lower: u32,
+    name_len: u16,
+    lower_len: u16,
+    is_dir: bool,
+}
+
+#[derive(Default)]
+pub struct Index {
+    entries: Vec<Entry>,
+    /// Raw name bytes (exact, may be non-UTF-8). Roots hold their full mount path.
+    names: Vec<u8>,
+    /// Lowercased UTF-8 names, used for matching.
+    lower: Vec<u8>,
+    /// Non-root ids sorted by lowercased name, so search results come out sorted.
+    order: Vec<u32>,
+}
+
+impl Index {
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn push(&mut self, parent: u32, name: &[u8], lower: &[u8], is_dir: bool) -> u32 {
+        let id = self.entries.len() as u32;
+        self.entries.push(Entry {
+            parent,
+            name: self.names.len() as u32,
+            lower: self.lower.len() as u32,
+            name_len: name.len() as u16,
+            lower_len: lower.len() as u16,
+            is_dir,
+        });
+        self.names.extend_from_slice(name);
+        self.lower.extend_from_slice(lower);
+        id
+    }
+
+    fn name_bytes(&self, id: u32) -> &[u8] {
+        let e = &self.entries[id as usize];
+        &self.names[e.name as usize..e.name as usize + e.name_len as usize]
+    }
+
+    fn lower_bytes(&self, id: u32) -> &[u8] {
+        let e = &self.entries[id as usize];
+        &self.lower[e.lower as usize..e.lower as usize + e.lower_len as usize]
+    }
+
+    pub fn name(&self, id: u32) -> String {
+        String::from_utf8_lossy(self.name_bytes(id)).into_owned()
+    }
+
+    pub fn is_dir(&self, id: u32) -> bool {
+        self.entries[id as usize].is_dir
+    }
+
+    /// Joins the chain of ancestor names, using `part` to pick raw or lowercased names.
+    fn join<'a>(&'a self, id: u32, part: impl Fn(&'a Self, u32) -> &'a [u8]) -> Vec<u8> {
+        let mut chain = vec![id];
+        let mut cur = id;
+        while self.entries[cur as usize].parent != NO_PARENT {
+            cur = self.entries[cur as usize].parent;
+            chain.push(cur);
+        }
+        let mut out = Vec::with_capacity(128);
+        for &c in chain.iter().rev() {
+            if !out.is_empty() && out.last() != Some(&b'/') {
+                out.push(b'/');
+            }
+            out.extend_from_slice(part(self, c));
+        }
+        out
+    }
+
+    pub fn path(&self, id: u32) -> PathBuf {
+        PathBuf::from(OsStr::from_bytes(&self.join(id, Self::name_bytes)))
+    }
+
+    /// Path of the folder containing `id`.
+    pub fn dir_path(&self, id: u32) -> PathBuf {
+        self.path(self.entries[id as usize].parent)
+    }
+
+    /// Space-separated terms must all match (AND). A term containing '/', or every term when
+    /// `match_path` is set, is matched against the full path; other terms against the name.
+    pub fn search(&self, query: &str, match_case: bool, match_path: bool) -> Vec<u32> {
+        let q = if match_case { query.to_string() } else { query.to_lowercase() };
+        let part: fn(&Self, u32) -> &[u8] = if match_case { Self::name_bytes } else { Self::lower_bytes };
+        let (path_terms, name_terms): (Vec<&str>, Vec<&str>) =
+            q.split_whitespace().partition(|t| match_path || t.contains('/'));
+        if path_terms.is_empty() && name_terms.is_empty() {
+            return self.order.clone();
+        }
+        let name_f: Vec<Finder> = name_terms.iter().map(Finder::new).collect();
+        let path_f: Vec<Finder> = path_terms.iter().map(Finder::new).collect();
+        self.order
+            .par_iter()
+            .copied()
+            .filter(|&id| {
+                let n = part(self, id);
+                name_f.iter().all(|f| f.find(n).is_some())
+                    && (path_f.is_empty() || {
+                        let p = self.join(id, part);
+                        path_f.iter().all(|f| f.find(&p).is_some())
+                    })
+            })
+            .collect()
+    }
+
+    /// Writes the index to `path` (via a temp file + rename, so a crash never leaves half a file).
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut b = Vec::with_capacity(16 * self.entries.len() + self.names.len() + self.lower.len());
+        b.extend_from_slice(MAGIC);
+        for n in [self.entries.len(), self.names.len(), self.lower.len(), self.order.len()] {
+            b.extend_from_slice(&(n as u64).to_le_bytes());
+        }
+        for e in &self.entries {
+            for v in [e.parent, e.name, e.lower] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&e.name_len.to_le_bytes());
+            b.extend_from_slice(&e.lower_len.to_le_bytes());
+            b.push(e.is_dir as u8);
+        }
+        b.extend_from_slice(&self.names);
+        b.extend_from_slice(&self.lower);
+        for v in &self.order {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, b)?;
+        std::fs::rename(tmp, path)
+    }
+
+    /// Reads an index written by `save`. Any truncated or inconsistent file is rejected.
+    pub fn load(path: &Path) -> io::Result<Index> {
+        let data = std::fs::read(path)?;
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "corrupt index cache");
+        let mut pos: usize = 0;
+        let mut take = |n: usize| -> io::Result<&[u8]> {
+            let s = data.get(pos..pos.checked_add(n).ok_or_else(bad)?).ok_or_else(bad)?;
+            pos += n;
+            Ok(s)
+        };
+        if take(MAGIC.len())? != MAGIC {
+            return Err(bad());
+        }
+        let mut lens = [0usize; 4];
+        for l in &mut lens {
+            *l = usize::try_from(u64::from_le_bytes(take(8)?.try_into().unwrap())).map_err(|_| bad())?;
+        }
+        let [n_entries, n_names, n_lower, n_order] = lens;
+        let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        let u16_at = |b: &[u8], i: usize| u16::from_le_bytes(b[i..i + 2].try_into().unwrap());
+        let raw = take(n_entries.checked_mul(ENTRY_BYTES).ok_or_else(bad)?)?;
+        let entries: Vec<Entry> = raw
+            .chunks_exact(ENTRY_BYTES)
+            .map(|c| Entry {
+                parent: u32_at(c, 0),
+                name: u32_at(c, 4),
+                lower: u32_at(c, 8),
+                name_len: u16_at(c, 12),
+                lower_len: u16_at(c, 14),
+                is_dir: c[16] != 0,
+            })
+            .collect();
+        let names = take(n_names)?.to_vec();
+        let lower = take(n_lower)?.to_vec();
+        let order: Vec<u32> = take(n_order.checked_mul(4).ok_or_else(bad)?)?
+            .chunks_exact(4)
+            .map(|c| u32_at(c, 0))
+            .collect();
+        let ok = entries.iter().all(|e| {
+            (e.parent == NO_PARENT || (e.parent as usize) < n_entries)
+                && e.name as usize + e.name_len as usize <= n_names
+                && e.lower as usize + e.lower_len as usize <= n_lower
+        }) && order.iter().all(|&i| (i as usize) < n_entries && entries[i as usize].parent != NO_PARENT);
+        if !ok {
+            return Err(bad());
+        }
+        Ok(Index { entries, names, lower, order })
+    }
+
+    fn finish(mut self) -> Self {
+        let mut order: Vec<u32> = (0..self.entries.len() as u32)
+            .filter(|&i| self.entries[i as usize].parent != NO_PARENT)
+            .collect();
+        order.par_sort_unstable_by(|&a, &b| {
+            self.lower_bytes(a).cmp(self.lower_bytes(b)).then(a.cmp(&b))
+        });
+        self.order = order;
+        self.entries.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self.lower.shrink_to_fit();
+        self
+    }
+}
+
+/// Decodes the octal escapes (`\040` = space) used in /proc/self/mountinfo.
+fn unescape(s: &str) -> PathBuf {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    PathBuf::from(OsStr::from_bytes(&out))
+}
+
+/// Returns (mount points to index, every mount point). Walks never cross into another mount;
+/// each indexed mount is walked from its own root instead.
+fn mounts() -> (Vec<PathBuf>, HashSet<PathBuf>) {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mut roots = Vec::new();
+    let mut all = HashSet::new();
+    let mut seen = HashSet::new();
+    for line in info.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        let Some(sep) = f.iter().position(|&x| x == "-") else { continue };
+        if f.len() < 5 || sep + 1 >= f.len() {
+            continue;
+        }
+        let mount_point = unescape(f[4]);
+        all.insert(mount_point.clone());
+        // Same device + same subtree mounted twice (bind mounts) is indexed once.
+        if FS_TYPES.contains(&f[sep + 1]) && seen.insert((f[2], f[3])) {
+            roots.push(mount_point);
+        }
+    }
+    (roots, all)
+}
+
+fn lowercase(name: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(name) {
+        Ok(s) => s.to_lowercase().into_bytes(),
+        Err(_) => String::from_utf8_lossy(name).to_lowercase().into_bytes(),
+    }
+}
+
+fn walk<'s>(
+    s: &rayon::Scope<'s>,
+    idx: &'s Mutex<Index>,
+    skip: &'s HashSet<PathBuf>,
+    dir: PathBuf,
+    id: u32,
+) {
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    // file_type() comes from the dirent, no extra stat on ext4/NTFS/FAT. Symlinks are not followed.
+    let items: Vec<_> = rd
+        .flatten()
+        .map(|e| {
+            let name = e.file_name();
+            let lower = lowercase(name.as_bytes());
+            (name, lower, e.file_type().is_ok_and(|t| t.is_dir()))
+        })
+        .collect();
+    let ids: Vec<u32> = {
+        let mut idx = idx.lock().unwrap();
+        items.iter().map(|(n, l, d)| idx.push(id, n.as_bytes(), l, *d)).collect()
+    };
+    for ((name, _, is_dir), child) in items.into_iter().zip(ids) {
+        if is_dir {
+            let path = dir.join(name);
+            if !skip.contains(&path) {
+                s.spawn(move |s| walk(s, idx, skip, path, child));
+            }
+        }
+    }
+}
+
+pub fn scan_roots(roots: &[PathBuf], skip: &HashSet<PathBuf>) -> Index {
+    let idx = Mutex::new(Index::default());
+    rayon::scope(|s| {
+        for root in roots {
+            let id = idx.lock().unwrap().push(NO_PARENT, root.as_os_str().as_bytes(), b"", true);
+            let (idx, path) = (&idx, root.clone());
+            s.spawn(move |s| walk(s, idx, skip, path, id));
+        }
+    });
+    idx.into_inner().unwrap().finish()
+}
+
+/// Full scan of every mounted ext*/NTFS/FAT/exFAT (and a few more) file system.
+pub fn scan() -> Index {
+    let (roots, all) = mounts();
+    scan_roots(&roots, &all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_and_search() {
+        let base = std::env::temp_dir().join(format!("evl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Alpha/Beta")).unwrap();
+        std::fs::create_dir_all(base.join("mnt")).unwrap();
+        std::fs::write(base.join("Alpha/Beta/Report Final.TXT"), "x").unwrap();
+        std::fs::write(base.join("Alpha/notes.md"), "x").unwrap();
+        std::fs::write(base.join("mnt/hidden.txt"), "x").unwrap();
+
+        let skip: HashSet<PathBuf> = [base.join("mnt")].into();
+        let idx = scan_roots(&[base.clone()], &skip);
+        // Alpha, Beta, Report Final.TXT, notes.md, mnt (not descended).
+        assert_eq!(idx.len(), 5);
+
+        let r = idx.search("report", false, false);
+        assert_eq!(r.len(), 1);
+        assert_eq!(idx.path(r[0]), base.join("Alpha/Beta/Report Final.TXT"));
+        assert_eq!(idx.dir_path(r[0]), base.join("Alpha/Beta"));
+        assert_eq!(idx.name(r[0]), "Report Final.TXT");
+        assert!(!idx.is_dir(r[0]));
+
+        assert_eq!(idx.search("FINAL rep", false, false).len(), 1);
+        assert_eq!(idx.search("final notes", false, false).len(), 0);
+        assert_eq!(idx.search("alpha/ .md", false, false).len(), 1);
+        assert_eq!(idx.search("beta/", false, false).len(), 1);
+        assert!(idx.search("hidden", false, false).is_empty());
+        assert_eq!(idx.search("Report", true, false).len(), 1);
+        assert_eq!(idx.search("report", true, false).len(), 0);
+        assert_eq!(idx.search("alpha", false, true).len(), 4); // Alpha, Beta, Report, notes.md
+        assert_eq!(idx.search("alpha", false, false).len(), 1);
+
+        // Results are sorted by name.
+        let all: Vec<String> = idx.search("", false, false).iter().map(|&i| idx.name(i)).collect();
+        assert_eq!(all, ["Alpha", "Beta", "mnt", "notes.md", "Report Final.TXT"]);
+
+        let file = base.join("index.bin");
+        idx.save(&file).unwrap();
+        let loaded = Index::load(&file).unwrap();
+        assert_eq!(loaded.search("report", false, false).iter().map(|&i| loaded.path(i)).collect::<Vec<_>>(), [idx.path(r[0])]);
+        assert_eq!(loaded.len(), idx.len());
+        let data = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &data[..data.len() - 3]).unwrap();
+        assert!(Index::load(&file).is_err());
+
+        assert_eq!(unescape(r"/media/a\040b"), PathBuf::from("/media/a b"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}

@@ -1,0 +1,108 @@
+name: Release
+
+# A push to main whose Cargo.toml version has no tag yet builds the .deb, publishes a GitHub
+# release, and (when the GPG secrets are set) rebuilds the signed APT repository on GitHub Pages.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      HAS_GPG: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check if version tag already exists
+        id: version
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if git tag -l "v$VERSION" | grep -q .; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "Tag v$VERSION already exists, skipping release"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install build dependencies
+        if: steps.version.outputs.new == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev libxcb1-dev dpkg-dev apt-utils
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.version.outputs.new == 'true'
+
+      - name: Test
+        if: steps.version.outputs.new == 'true'
+        run: cargo test --release
+
+      - name: Build .deb
+        if: steps.version.outputs.new == 'true'
+        run: SKIP_BUILD=0 scripts/build-deb.sh
+
+      - name: Publish GitHub release
+        if: steps.version.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=${{ steps.version.outputs.version }}
+          NOTES=$(sed -n "/^## \[$VERSION\]/,/^## \[/{ /^## \[/d; p; }" CHANGELOG.md)
+          gh release create "v$VERSION" dist/anything_*_amd64.deb \
+            --title "Anything v$VERSION" --notes "${NOTES:-Release v$VERSION}" --latest
+
+      - name: Import GPG key
+        if: steps.version.outputs.new == 'true' && env.HAS_GPG == 'true'
+        uses: crazy-max/ghaction-import-gpg@v7
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+
+      - name: Checkout gh-pages
+        if: steps.version.outputs.new == 'true' && env.HAS_GPG == 'true'
+        uses: actions/checkout@v6
+        with:
+          ref: gh-pages
+          path: gh-pages
+        continue-on-error: true
+
+      - name: Build APT repository
+        if: steps.version.outputs.new == 'true' && env.HAS_GPG == 'true'
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          mkdir -p apt-repo/pool/main apt-repo/dists/stable/main/binary-amd64
+          cp gh-pages/pool/main/*.deb apt-repo/pool/main/ 2>/dev/null || true
+          cp dist/*.deb apt-repo/pool/main/
+          cp anything-archive-keyring.gpg pages/index.html assets/logo.svg apt-repo/
+
+          cd apt-repo
+          dpkg-scanpackages --arch amd64 pool/ > dists/stable/main/binary-amd64/Packages
+          gzip -kf dists/stable/main/binary-amd64/Packages
+          cd dists/stable
+          apt-ftparchive release . > Release
+          printf 'Origin: Anything\nLabel: Anything APT Repository\nSuite: stable\nCodename: stable\nArchitectures: amd64\nComponents: main\n' \
+            | cat - Release > Release.tmp && mv Release.tmp Release
+          KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}')
+          for args in "--armor --detach-sign --output Release.gpg" "--clearsign --output InRelease"; do
+            echo "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --default-key "$KEY" $args Release
+          done
+
+      - name: Deploy to GitHub Pages
+        if: steps.version.outputs.new == 'true' && env.HAS_GPG == 'true'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./apt-repo
+          publish_branch: gh-pages

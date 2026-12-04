@@ -1,0 +1,132 @@
+<p align="center"><img src="assets/logo.svg" width="160" alt="Anything logo"></p>
+
+# Anything
+
+An instant file-name search for Ubuntu, inspired by voidtools Everything: it sits in the system
+tray, opens with a global shortcut, and finds files and folders by name as you type. It is written in Rust with
+[GPUI](https://www.gpui.rs/).
+
+## Install
+
+### From the APT repository (Ubuntu, Debian, Linux Mint; amd64)
+
+One-time setup:
+
+```sh
+curl -fsSL https://kmmuntasir.github.io/anything/anything-archive-keyring.gpg \
+  | sudo gpg --dearmor -o /usr/share/keyrings/anything-archive-keyring.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/anything-archive-keyring.gpg] https://kmmuntasir.github.io/anything stable main" \
+  | sudo tee /etc/apt/sources.list.d/anything.list
+sudo apt update
+```
+
+Install, then start **Anything** from the app menu (it also starts in the tray at every login):
+
+```sh
+sudo apt install anything
+```
+
+Upgrade with `sudo apt update && sudo apt upgrade`. Uninstall:
+
+```sh
+sudo apt remove anything
+sudo rm /etc/apt/sources.list.d/anything.list /usr/share/keyrings/anything-archive-keyring.gpg
+```
+
+The `.deb` is also attached to each [GitHub release](https://github.com/kmmuntasir/anything/releases).
+
+### From source (current user only)
+
+```sh
+./install.sh             # build, install ~/.local/bin/anything, autostart at login, start now
+./install.sh --uninstall # remove it again
+```
+
+Requirements: a Rust toolchain, plus the usual GPUI build dependencies (`libxkbcommon-dev`,
+`libwayland-dev`, `libvulkan-dev`, `libfontconfig1-dev`, `libxcb1-dev`).
+
+The first time it starts, GNOME asks you to confirm the global shortcut
+(**Ctrl+Alt+Space** by default). Change it in **Tools → Global Shortcut…** or in GNOME
+Settings (Apps → Anything).
+
+The tray icon needs a StatusNotifier host. On Ubuntu that is the "Ubuntu AppIndicators"
+extension:
+
+```sh
+gnome-extensions enable ubuntu-appindicators@ubuntu.com
+```
+
+## Use
+
+| Key / action                | Effect                                            |
+| --------------------------- | ------------------------------------------------- |
+| Ctrl+Alt+Space              | Show the window (empty search) or hide it         |
+| Alt+F / E / V / S / T / H   | Open a menu; arrows and Enter work inside it      |
+| Type                        | Search as you type                                |
+| Left / Right, Home / End, Ctrl+Left / Right | Move the cursor (add Shift to select) |
+| Ctrl+A, Ctrl+C / X / V, Ctrl+Z / Y | Select all, copy, cut, paste, undo, redo in the search box |
+| Mouse drag, double-click, triple-click in the box | Select text, a word, all text |
+| `foo bar`                   | Names containing both `foo` and `bar`             |
+| `music/ flac`               | A term with `/` is matched against the full path  |
+| Up / Down / PgUp / PgDn     | Move the selection                                |
+| Enter or double-click row   | Open the item                                     |
+| Ctrl+Enter or double-click path | Open the containing folder with the item selected |
+| Ctrl+Shift+C                | Copy the full path                                |
+| Ctrl+I / Ctrl+U             | Toggle Match Case / Match Path                    |
+| Esc or ✕                    | Hide (see Settings)                               |
+| F5                          | Rescan now                                        |
+| Ctrl+Q                      | Quit (also in the tray menu)                      |
+
+Running `anything` while it is already running toggles the window, so you can also
+bind that command to a key in any desktop that has no GlobalShortcuts portal.
+
+## Settings
+
+Chosen from the menus and saved in `~/.config/anything/settings`:
+
+- **View → System / Light / Dark Theme.** System follows the desktop's dark-style setting.
+- **Search → Match Case, Match Path.**
+- **Tools → Global Shortcut…**: press the new key combination. It needs Ctrl, Alt or Super,
+  or a function key alone. On GNOME the change takes effect at once. On other desktops,
+  change it in the desktop's keyboard settings.
+
+File icons come from your desktop icon theme, chosen by file extension.
+
+## How it works
+
+- **Index**: every mounted ext2/3/4, NTFS (`ntfs3` or `ntfs-3g`/`fuseblk`), FAT, exFAT,
+  btrfs, xfs and f2fs file system is walked in parallel. Only names, parents and the
+  file/folder flag are stored; size and date are read lazily for visible rows. About 2 million
+  entries search in under 10 ms.
+- **Freshness**: the index is saved to `~/.cache/anything/index.bin` so it is
+  available right after login. It is rebuilt in the background at start-up, whenever the
+  window is shown and the index is more than 2 minutes old, and on F5. There are no live
+  file-system notifications (the kernel only offers those for whole disks to root).
+- **Global shortcut**: Wayland does not let apps grab keys, so the shortcut is requested from
+  the XDG GlobalShortcuts portal. Each key press comes with an XDG activation token, which
+  lets the window take focus despite GNOME's focus-stealing prevention.
+- **Window placement**: Wayland apps cannot place their own windows, so the window runs
+  through XWayland (X11). Hiding closes it; the next show opens a new window at the saved
+  position, on the current workspace.
+- **Open location**: uses the `org.freedesktop.FileManager1.ShowItems` D-Bus call (Nautilus,
+  Dolphin, Nemo, ...), falling back to opening the folder with `xdg-open`.
+
+## Vendored crates
+
+- `vendor/gpui`: GPUI 0.2.2 with small patches (search for `anything patch`): activate a
+  window with an activation token supplied by the app (Wayland and X11), keep the event loop
+  running when the last window closes, force the X11 backend, and keep an X11 window at the
+  requested position.
+- `vendor/xattr`: xattr 0.2.3 (a GPUI dependency) fixed to build with current `libc`
+  (`ENOATTR` is `ENODATA` on Linux).
+
+## Known limits
+
+- The window uses XWayland, so text may look slightly soft with fractional scaling unless
+  GNOME's `xwayland-native-scaling` experimental feature is on.
+
+- Without a token (e.g. the plain `anything` command run from a terminal), GNOME
+  Wayland may only flash "Anything is ready" instead of raising the window.
+- There is no scrollbar yet (scroll with the wheel or the keyboard), and columns cannot be
+  sorted or resized.
+- Names that are not valid UTF-8 are shown with replacement characters.

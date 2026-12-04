@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anything: instant file search for Linux</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<style>
+  :root { color-scheme: light dark; --accent: #fe7f06; }
+  body { font: 16px/1.6 system-ui, sans-serif; max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; }
+  header { text-align: center; }
+  header img { width: 128px; height: 128px; }
+  h1 { margin: .25rem 0 0; font-size: 2.4rem; }
+  .tag { margin: 0 0 2rem; opacity: .8; }
+  h2 { border-bottom: 2px solid var(--accent); padding-bottom: .2rem; margin-top: 2.2rem; }
+  pre { background: rgba(127,127,127,.12); padding: .9rem 1rem; border-radius: 8px; overflow-x: auto; font-size: .9rem; }
+  a { color: var(--accent); }
+  footer { margin-top: 3rem; font-size: .9rem; opacity: .7; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <img src="logo.svg" alt="Anything logo">
+  <h1>Anything</h1>
+  <p class="tag">Find any file or folder by name, instantly. Lives in the tray, opens with a global shortcut.</p>
+</header>
+
+<h2>Install (Ubuntu, Debian, Linux Mint; amd64)</h2>
+<p>One-time setup:</p>
+<pre>curl -fsSL https://kmmuntasir.github.io/anything/anything-archive-keyring.gpg \
+  | sudo gpg --dearmor -o /usr/share/keyrings/anything-archive-keyring.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/anything-archive-keyring.gpg] https://kmmuntasir.github.io/anything stable main" \
+  | sudo tee /etc/apt/sources.list.d/anything.list
+sudo apt update</pre>
+<p>Install, then start <b>Anything</b> from the app menu:</p>
+<pre>sudo apt install anything</pre>
+<p>Upgrade:</p>
+<pre>sudo apt update &amp;&amp; sudo apt upgrade</pre>
+<p>Uninstall:</p>
+<pre>sudo apt remove anything
+sudo rm /etc/apt/sources.list.d/anything.list /usr/share/keyrings/anything-archive-keyring.gpg</pre>
+
+<h2>Use</h2>
+<p>Press <b>Ctrl+Alt+Space</b> (GNOME asks you to confirm it the first time; change it in
+Tools → Global Shortcut…), type part of a name, press Enter to open, Ctrl+Enter or double-click
+the path to show it in its folder. On Ubuntu, the tray icon needs the
+<i>Ubuntu AppIndicators</i> extension enabled.</p>
+
+<footer>
+  <a href="https://github.com/kmmuntasir/anything">Source code and releases on GitHub</a> · GPL-3.0
+</footer>
+</body>
+</html>

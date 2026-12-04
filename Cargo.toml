@@ -1,0 +1,27 @@
+[package]
+name = "anything"
+version = "0.1.0"
+edition = "2024"
+description = "Find files and folders by name instantly, like Everything on Windows"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/kmmuntasir/anything"
+
+[dependencies]
+ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+async-channel = "2.5.0"
+futures = "0.3"
+gpui = "0.2.2"
+ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }
+libc = "0.2.191"
+memchr = "2.8.3"
+rayon = "1.12.0"
+unicode-segmentation = "1.13.3"
+
+# xattr 0.2.3 (pulled in by gpui 0.2.2) uses libc::ENOATTR, removed from newer libc; on Linux it equals ENODATA.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+# gpui 0.2.2 + a small patch: open Wayland windows with an XDG activation token (see ACTIVATION_TOKEN).
+gpui = { path = "vendor/gpui" }
+
+[profile.release]
+strip = true
