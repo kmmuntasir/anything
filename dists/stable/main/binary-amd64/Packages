@@ -1,0 +1,20 @@
+Package: anything
+Version: 0.1.0
+Architecture: amd64
+Maintainer: Muntasir Billah Munna <kmmuntasir@gmail.com>
+Installed-Size: 23532
+Depends: libc6, libgcc-s1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0, libglib2.0-bin, xdg-utils
+Recommends: mesa-vulkan-drivers | vulkan-icd, xdg-desktop-portal, gnome-shell-extension-appindicator
+Filename: pool/main/anything_0.1.0_amd64.deb
+Size: 6779686
+MD5sum: 21da0473384c951bf95f53829cf8b3f2
+SHA1: 9748958b58f0ecc8c0b2f99ba928b550ec943463
+SHA256: cb0be4abd29fea0bbaf2d44020482e0108d2f82f96781d3caa2f067f8ef5f297
+Section: utils
+Priority: optional
+Homepage: https://github.com/kmmuntasir/anything
+Description: Find files and folders by name instantly
+ Anything indexes the names of all files and folders on local ext4, NTFS,
+ FAT, exFAT, Btrfs, XFS and F2FS drives and finds them as you type. It lives
+ in the system tray and opens with a global keyboard shortcut.
+

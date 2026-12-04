@@ -1,0 +1,42 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: Anything
+Label: Anything APT Repository
+Suite: stable
+Codename: stable
+Architectures: amd64
+Components: main
+Date: Fri, 04 Dec 2026 21:12:58 +0000
+MD5Sum:
+ b1803b3091cbaa11b982b33ece5ce453               38 Release
+ f79eb5a3f5863c7ab81d2f85941b9968              947 main/binary-amd64/Packages
+ 99c5700b93ae9f93f7d5513925693477              632 main/binary-amd64/Packages.gz
+SHA1:
+ dc2d01b25b5871ef5203e4c028f12eb26bd00a48               38 Release
+ 6b7c0e4cd4553689753045a02711ac6e5ef25c2d              947 main/binary-amd64/Packages
+ 6db6f65e5dcec3dbbcc37e35b021ce81b0b00c4f              632 main/binary-amd64/Packages.gz
+SHA256:
+ e6fe9d17ef01905b7856b70c6364c50dc9e364d19e7eed54239bb4467353310a               38 Release
+ dcefa7f4de06e36d675f18ca84aa17e3179f49295cc680089e4c31c325cb833f              947 main/binary-amd64/Packages
+ 2d2cd2ab0b89866d4c0cc63c9b58f517788dea93c85e9aaf91904a7fe5df8cef              632 main/binary-amd64/Packages.gz
+SHA512:
+ 4790667a62f4227e4eae881de8faa8a2c96d3d601132e3c688ca18be303669642eb8ea528eea7b8c190d03a65d8cb7bde31617b080cd039d1867e45b96375b19               38 Release
+ 6851a2d3d6c6d373bbaf1db8354fe32319f08497f111844f0d2de110aec6ffb216800d71d72d971018e38225f65b7a322ed289fab40c696f08430db9ccf90883              947 main/binary-amd64/Packages
+ 9e1f0d9f172400607f22c98334dec4b657ad1ba8ccdbb7fd1e3409a8ae9a6635a94826c0b8bb25e2aee7b5bd208cad71cbf589187e18e9094b5adb1edf0b9caf              632 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEPRAwGvB4an2vQeNddEFJdjk9Ux4FAmsTLNsACgkQdEFJdjk9
+Ux7UwBAAg7yT3dY5fEER5liQEGulVlbfzBGYh5QXABzlpVcQi51SQijIyETa9eFC
+yUSgyDSg4gd6BeuSDwEf4y8hBIMT09n83qRkLCOSm+gbARXz1MdfapsSPX5fNNtU
+CkDKpssh3hcTRN3gXTRZHOn3p3m4m/Rt0FcIVjbhjrukJE+tqouzP0y3lOJ6c2oV
+2scgJyZSsdKd4L2yKbjAaqMvPws/eWSqTceYt+V7I+TE/61gHGgG5K+HcgTZk8qq
+Pl07qTj5V5MiavuaV/VkzD7hx7CDW6SR1wqVSMp9dK+VglZo2JgxGzqfEAnzsRtp
+vZMyv5GyS8a0mqacRCBrsX7vlcPtrL0Nwo9K9QRQWLjTGzo0GGOTpHCKS3Jk/m7U
+jUIu+k56eU1MUZBuUsGEKXEsXHy0qjS59BCFUdkYpZpVNRIwJnTQPrUXnN2uTJmc
+jFkXKXyeiW96rgrN4Z8/eYKtqb6ssCaWWeyjFgZ89epftUx+a8DmjjM+tQJy6Ls7
+yTAtGuZYWpUy4xuDbkfOMdHElcRT5/XY0umYWaFsrgJzjngodYRI1bMVewzcD9z1
+gZlGYM+tPUsFO5NtwwQu42C/2u25u0lM6WtipgX7SZzQlWJz/HuQ7fevnXo6G4yU
+sf19urYvIU/ULvzbOUyIXIokVhWoB2SsWvqgzw3V46qEdj1Lo5I=
+=vnN1
+-----END PGP SIGNATURE-----
