@@ -12,3 +12,9 @@ First release.
 - Everything-style menus, file icons from the desktop icon theme, System/Light/Dark theme.
 - Full text editing in the search box (selection, word jumps, clipboard, undo).
 - Double-click a path to open its folder with the item selected.
+- Sort by any column (click its header, again to reverse) and resize columns by dragging;
+  both are remembered.
+- Scrollbar beside the result list.
+- Names in legacy encodings (not valid UTF-8) are shown as Latin-1 and can be searched.
+- Own title bar with minimize, maximize/restore and close; the window reopens at its last
+  position on the current workspace.
