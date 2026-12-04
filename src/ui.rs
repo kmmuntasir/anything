@@ -24,7 +24,7 @@ use std::sync::Arc;
 /// Sorting by size or date reads every result from disk; above this many results the list
 /// stays sorted by name and the status bar says why.
 const STAT_SORT_LIMIT: usize = 100_000;
-const SCROLLBAR_W: f32 = 12.;
+const SCROLLBAR_W: f32 = 14.;
 const ROW_H: f32 = 22.;
 const PAGE: usize = 20;
 
@@ -755,15 +755,17 @@ impl Render for SearchView {
                     .on_click(|_, _, cx| cx.stop_propagation()),
             )
         };
-        let scrollbar = self.scroll_geometry().map(|g| {
-            div()
+        // (track, thumb, thumb hover)
+        let (track, thumb, thumb_hover) = if dark { (0x2b2b2b, 0x6b6b6b, 0x8c8c8c) } else { (0xf0f0f0, 0xbdbdbd, 0x9a9a9a) };
+        let scrollbar = div()
                 .id("scrollbar")
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_0()
+                .relative()
+                .flex_none()
+                .h_full()
                 .w(px(SCROLLBAR_W))
-                .bg(rgba(if dark { 0xffffff0a } else { 0x0000000a }))
+                .bg(rgb(track))
+                .border_l_1()
+                .border_color(rgb(c.border))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -777,18 +779,17 @@ impl Render for SearchView {
                         this.drag_thumb(ev.position.y, grab, cx);
                     }),
                 )
-                .child(
+                .children(self.scroll_geometry().map(|g| {
                     div()
                         .absolute()
-                        .left(px(2.))
-                        .right(px(2.))
+                        .left(px(3.))
+                        .right(px(3.))
                         .top(g.thumb_top)
                         .h(g.thumb_h)
                         .rounded(px(4.))
-                        .bg(rgba(if dark { 0xffffff40 } else { 0x00000040 }))
-                        .hover(|d| d.bg(rgba(if dark { 0xffffff70 } else { 0x00000070 }))),
-                )
-        });
+                        .bg(rgb(thumb))
+                        .hover(|d| d.bg(rgb(thumb_hover)))
+                }));
 
         div()
             .track_focus(&self.focus)
@@ -875,11 +876,12 @@ impl Render for SearchView {
                     .child(header(0, SortKey::Name, "Name", cx))
                     .child(header(1, SortKey::Path, "Path", cx))
                     .child(header(2, SortKey::Size, "Size", cx).justify_end())
-                    .child(header(3, SortKey::Date, "Date Modified", cx)),
+                    .child(header(3, SortKey::Date, "Date Modified", cx))
+                    .child(div().flex_none().w(px(SCROLLBAR_W))),
             )
             .child(
                 div()
-                    .relative()
+                    .flex()
                     .flex_1()
                     .min_h_0()
                     .child(
@@ -891,9 +893,10 @@ impl Render for SearchView {
                             }),
                         )
                         .track_scroll(self.scroll.clone())
-                        .size_full(),
+                        .flex_1()
+                        .h_full(),
                     )
-                    .children(scrollbar),
+                    .child(scrollbar),
             )
             .child(
                 div()
