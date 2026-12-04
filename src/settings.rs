@@ -9,6 +9,27 @@ pub enum Theme {
     Dark,
 }
 
+/// Column the results are sorted by.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SortKey {
+    Name,
+    Path,
+    Size,
+    Date,
+}
+
+impl SortKey {
+    const ALL: [(SortKey, &str); 4] =
+        [(SortKey::Name, "name"), (SortKey::Path, "path"), (SortKey::Size, "size"), (SortKey::Date, "date")];
+
+    fn id(self) -> &'static str {
+        SortKey::ALL.iter().find(|(k, _)| *k == self).map_or("name", |(_, id)| id)
+    }
+}
+
+/// Default widths of the Name, Path and Size columns; Date Modified takes the rest.
+pub const COLUMNS: [f32; 3] = [340., 440., 90.];
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     /// Global shortcut in XDG portal syntax, e.g. `CTRL+ALT+space`.
@@ -18,13 +39,17 @@ pub struct Settings {
     pub match_path: bool,
     /// Last window bounds (x, y, width, height in logical pixels), restored on open.
     pub window: Option<[f32; 4]>,
+    /// Widths of the Name, Path and Size columns, in logical pixels.
+    pub columns: [f32; 3],
+    /// Sort column, and whether the order is descending.
+    pub sort: (SortKey, bool),
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             hotkey: crate::hotkey::DEFAULT.into(),
-            theme: Theme::System, match_case: false, match_path: false, window: None }
+            theme: Theme::System, match_case: false, match_path: false, window: None, columns: COLUMNS, sort: (SortKey::Name, false) }
     }
 }
 
@@ -50,6 +75,18 @@ impl Settings {
                     let n: Vec<f32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
                     s.window = <[f32; 4]>::try_from(n).ok().filter(|w| w[2] > 0. && w[3] > 0.);
                 }
+                ("columns", v) => {
+                    let n: Vec<f32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                    if let Ok(c) = <[f32; 3]>::try_from(n) {
+                        s.columns = c.map(|w| w.clamp(40., 4000.));
+                    }
+                }
+                ("sort", v) => {
+                    let (key, dir) = v.split_once(',').unwrap_or((v, "asc"));
+                    if let Some((k, _)) = SortKey::ALL.iter().find(|(_, id)| *id == key) {
+                        s.sort = (*k, dir == "desc");
+                    }
+                }
                 ("hotkey", v) if crate::hotkey::Hotkey::parse(v).is_some() => s.hotkey = v.into(),
                 _ => {}
             }
@@ -64,9 +101,15 @@ impl Settings {
             Theme::Dark => "dark",
         };
         let window = self.window.map(|[x, y, w, h]| format!("window={x},{y},{w},{h}\n")).unwrap_or_default();
+        let [c0, c1, c2] = self.columns;
+        let (key, desc) = self.sort;
         format!(
-            "hotkey={}\ntheme={theme}\nmatch_case={}\nmatch_path={}\n{window}",
-            self.hotkey, self.match_case, self.match_path
+            "hotkey={}\ntheme={theme}\nmatch_case={}\nmatch_path={}\ncolumns={c0},{c1},{c2}\nsort={},{}\n{window}",
+            self.hotkey,
+            self.match_case,
+            self.match_path,
+            key.id(),
+            if desc { "desc" } else { "asc" }
         )
     }
 
@@ -98,6 +141,8 @@ mod tests {
             match_case: true,
             match_path: false,
             window: Some([10., -20.5, 1000., 620.]),
+            columns: [200., 300.5, 80.],
+            sort: (SortKey::Date, true),
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse("theme=purple\ngarbage\n"), Settings::default());

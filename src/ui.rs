@@ -5,15 +5,15 @@
 use crate::hotkey::Hotkey;
 use crate::index::Index;
 use crate::text_input::{self, InputColors, TextInput};
-use crate::settings::{Settings, Theme};
+use crate::settings::{Settings, SortKey, Theme};
 use crate::{APP_NAME, Msg, Shared};
 use async_channel::{Receiver, Sender};
 use gpui::{
     App, Application, Bounds, ClickEvent, ClipboardItem, Context, Decorations, Entity, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ResizeEdge, ScrollStrategy,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ResizeEdge, ScrollStrategy,
     Size, Subscription, Task, UniformListScrollHandle, Window, WindowAppearance,
     WindowBounds, WindowDecorations, WindowOptions, anchored, deferred, div, img, prelude::*, px,
-    relative, rgb, rgba, size, uniform_list,
+    rgb, rgba, size, uniform_list,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -21,10 +21,10 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-// Column widths as fractions of the row.
-const W_NAME: f32 = 0.34;
-const W_PATH: f32 = 0.44;
-const W_SIZE: f32 = 0.09;
+/// Sorting by size or date reads every result from disk; above this many results the list
+/// stays sorted by name and the status bar says why.
+const STAT_SORT_LIMIT: usize = 100_000;
+const SCROLLBAR_W: f32 = 12.;
 const ROW_H: f32 = 22.;
 const PAGE: usize = 20;
 
@@ -156,7 +156,27 @@ struct SearchView {
     dialog: Option<Dialog>,
     title: String,
     dark: bool,
+    /// Set when the chosen sort could not be applied (too many results to sort by size/date).
+    sort_note: Option<String>,
+    drag: Option<Drag>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A mouse drag in progress.
+#[derive(Clone, Copy)]
+enum Drag {
+    /// Resizing a column by its header's right edge.
+    Column { col: usize, start_x: Pixels, start_w: f32 },
+    /// Moving the scrollbar thumb; `grab` is where the thumb was taken, from its top.
+    Thumb { grab: Pixels },
+}
+
+/// The scrollbar's geometry from the list's last layout.
+struct ScrollGeometry {
+    track: Bounds<Pixels>,
+    max: Pixels,
+    thumb_top: Pixels,
+    thumb_h: Pixels,
 }
 
 impl SearchView {
@@ -175,10 +195,15 @@ impl SearchView {
         let query = self.query.clone();
         let s = self.settings();
         self.search_task = Some(cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_spawn(async move { index.search(&query, s.match_case, s.match_path) })
+            let (results, note) = cx
+                .background_spawn(async move {
+                    let mut results = index.search(&query, s.match_case, s.match_path);
+                    let note = sort_results(&index, &mut results, s.sort);
+                    (results, note)
+                })
                 .await;
             this.update(cx, |this, cx| {
+                this.sort_note = note;
                 this.results = Arc::new(results);
                 this.select(0);
                 cx.notify();
@@ -402,7 +427,7 @@ impl SearchView {
         })
     }
 
-    fn render_row(&mut self, ix: usize, c: Colors, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_row(&mut self, ix: usize, c: Colors, cols: [f32; 3], cx: &mut Context<Self>) -> gpui::AnyElement {
         let id = self.results[ix];
         let is_dir = self.index.is_dir(id);
         let meta = self.meta(id);
@@ -434,7 +459,7 @@ impl SearchView {
                 cx.notify();
             }))
             .child(
-                column(W_NAME)
+                column(cols[0])
                     .gap_1()
                     .child(match icon {
                         Some(path) => img(path).size(px(16.)).flex_none().into_any_element(),
@@ -443,7 +468,7 @@ impl SearchView {
                     .child(div().overflow_hidden().text_ellipsis().child(name)),
             )
             .child(
-                column(W_PATH)
+                column(cols[1])
                     .id(("path", ix))
                     .child(div().overflow_hidden().text_ellipsis().child(dir))
                     // Double-clicking the path opens the containing folder with the item selected.
@@ -454,9 +479,38 @@ impl SearchView {
                         }
                     })),
             )
-            .child(column(W_SIZE).justify_end().pr_3().child(size))
+            .child(column(cols[2]).justify_end().pr_3().child(size))
             .child(div().flex_1().px_2().overflow_hidden().whitespace_nowrap().child(date))
             .into_any_element()
+    }
+
+    fn scroll_geometry(&self) -> Option<ScrollGeometry> {
+        let state = self.scroll.0.borrow();
+        let handle = &state.base_handle;
+        let track = handle.bounds();
+        let max = handle.max_offset().height;
+        let view = track.size.height;
+        if max <= px(0.) || view <= px(0.) {
+            return None;
+        }
+        let thumb_h = (view * (view / (view + max))).max(px(24.)).min(view);
+        let thumb_top = (view - thumb_h) * (-handle.offset().y / max).clamp(0., 1.);
+        Some(ScrollGeometry { track, max, thumb_top, thumb_h })
+    }
+
+    /// Moves the thumb so that the point taken (`grab` below its top) is at `y`.
+    fn drag_thumb(&mut self, y: Pixels, grab: Pixels, cx: &mut Context<Self>) {
+        let Some(g) = self.scroll_geometry() else { return };
+        let room = g.track.size.height - g.thumb_h;
+        let ratio = if room > px(0.) { ((y - g.track.origin.y - grab) / room).clamp(0., 1.) } else { 0. };
+        self.scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.), -(g.max * ratio)));
+        cx.notify();
+    }
+
+    fn end_drag(&mut self) {
+        if let Some(Drag::Column { .. }) = self.drag.take() {
+            self.shared.settings.lock().unwrap().save();
+        }
     }
 
     fn render_menu_bar(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
@@ -615,7 +669,7 @@ impl SearchView {
 /// A fixed-width table column that clips its content.
 fn column(width: f32) -> gpui::Div {
     div()
-        .w(relative(width))
+        .w(px(width))
         .flex()
         .flex_none()
         .items_center()
@@ -647,12 +701,94 @@ impl Render for SearchView {
         }
         let scanning = self.shared.scanning.load(std::sync::atomic::Ordering::Relaxed);
         let count = format!(
-            "{}{} objects",
+            "{}{}{} objects",
+            self.sort_note.as_deref().map(|n| format!("{n}   ")).unwrap_or_default(),
             if scanning { "Indexing…   " } else { "" },
             group(self.results.len() as u64)
         );
         let status = self.status_text();
-        let header = |w: f32, t: &'static str| column(w).py_1().border_r_1().border_color(rgb(c.border)).child(t);
+        let settings = self.settings();
+        let cols = settings.columns;
+        let (sort_key, sort_desc) = settings.sort;
+        let header = |i: usize, key: SortKey, title: &'static str, cx: &mut Context<Self>| {
+            let arrow = match (sort_key == key, sort_desc) {
+                (false, _) => "",
+                (true, false) => " ▲",
+                (true, true) => " ▼",
+            };
+            let cell = match cols.get(i) {
+                Some(&w) => column(w).relative(),
+                None => div().flex_1().flex().items_center().px_2().overflow_hidden().whitespace_nowrap(),
+            };
+            let cell = cell
+                .id(("head", i))
+                .py_1()
+                .border_r_1()
+                .border_color(rgb(c.border))
+                .hover(|d| d.bg(rgb(c.hover)))
+                .child(format!("{title}{arrow}"))
+                // Same column again reverses the order; a new column starts ascending.
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_settings(|s| s.sort = (key, s.sort.0 == key && !s.sort.1));
+                    this.search(cx);
+                }));
+            if i >= cols.len() {
+                return cell;
+            }
+            cell.child(
+                div()
+                    .id(("grip", i))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(-4.))
+                    .w(px(8.))
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let start_w = this.settings().columns[i];
+                            this.drag = Some(Drag::Column { col: i, start_x: ev.position.x, start_w });
+                        }),
+                    )
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+            )
+        };
+        let scrollbar = self.scroll_geometry().map(|g| {
+            div()
+                .id("scrollbar")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(SCROLLBAR_W))
+                .bg(rgba(if dark { 0xffffff0a } else { 0x0000000a }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let Some(g) = this.scroll_geometry() else { return };
+                        let y = ev.position.y - g.track.origin.y;
+                        // On the thumb: drag it from where it was taken. On the track: centre
+                        // the thumb there, then drag.
+                        let grab = if y >= g.thumb_top && y <= g.thumb_top + g.thumb_h { y - g.thumb_top } else { g.thumb_h / 2. };
+                        this.drag = Some(Drag::Thumb { grab });
+                        this.drag_thumb(ev.position.y, grab, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(2.))
+                        .right(px(2.))
+                        .top(g.thumb_top)
+                        .h(g.thumb_h)
+                        .rounded(px(4.))
+                        .bg(rgba(if dark { 0xffffff40 } else { 0x00000040 }))
+                        .hover(|d| d.bg(rgba(if dark { 0xffffff70 } else { 0x00000070 }))),
+                )
+        });
 
         div()
             .track_focus(&self.focus)
@@ -668,6 +804,19 @@ impl Render for SearchView {
                     }
                 }),
             )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| match this.drag {
+                Some(_) if ev.pressed_button != Some(MouseButton::Left) => this.end_drag(),
+                Some(Drag::Column { col, start_x, start_w }) => {
+                    let w = (start_w + f32::from(ev.position.x - start_x)).clamp(40., 4000.);
+                    // Saved to disk when the drag ends.
+                    this.shared.settings.lock().unwrap().columns[col] = w;
+                    cx.notify();
+                }
+                Some(Drag::Thumb { grab }) => this.drag_thumb(ev.position.y, grab, cx),
+                None => {}
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.end_drag()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.end_drag()))
             .relative()
             .size_full()
             .flex()
@@ -723,21 +872,28 @@ impl Render for SearchView {
                     .text_sm()
                     .border_b_1()
                     .border_color(rgb(c.border))
-                    .child(header(W_NAME, "Name"))
-                    .child(header(W_PATH, "Path"))
-                    .child(header(W_SIZE, "Size").justify_end())
-                    .child(div().flex_1().px_2().py_1().child("Date Modified")),
+                    .child(header(0, SortKey::Name, "Name", cx))
+                    .child(header(1, SortKey::Path, "Path", cx))
+                    .child(header(2, SortKey::Size, "Size", cx).justify_end())
+                    .child(header(3, SortKey::Date, "Date Modified", cx)),
             )
             .child(
-                uniform_list(
-                    "results",
-                    self.results.len(),
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        range.map(|ix| this.render_row(ix, c, cx)).collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(self.scroll.clone())
-                .flex_1(),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "results",
+                            self.results.len(),
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                range.map(|ix| this.render_row(ix, c, cols, cx)).collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(self.scroll.clone())
+                        .size_full(),
+                    )
+                    .children(scrollbar),
             )
             .child(
                 div()
@@ -755,6 +911,44 @@ impl Render for SearchView {
             )
             .when_some(self.dialog, |d, dialog| d.child(self.render_dialog(dialog, c, cx)))
     }
+}
+
+/// Sorts search results (they arrive sorted by name, ascending). Returns a note for the status
+/// bar when the sort was not applied.
+fn sort_results(index: &Index, ids: &mut Vec<u32>, (key, desc): (SortKey, bool)) -> Option<String> {
+    use rayon::prelude::*;
+    use std::os::unix::fs::MetadataExt;
+    match key {
+        SortKey::Name => {}
+        SortKey::Path => index.sort_by_path(ids),
+        SortKey::Size | SortKey::Date => {
+            if ids.len() > STAT_SORT_LIMIT {
+                let what = if key == SortKey::Size { "size" } else { "date" };
+                return Some(format!("Too many results to sort by {what}; type more to narrow them"));
+            }
+            // Folders have no size: they sort before all files (after, descending).
+            let mut keyed: Vec<(i64, u32)> = ids
+                .par_iter()
+                .map(|&id| {
+                    let md = std::fs::symlink_metadata(index.path(id)).ok();
+                    let k = match (key, md) {
+                        (_, None) => i64::MIN,
+                        (SortKey::Size, _) if index.is_dir(id) => i64::MIN,
+                        (SortKey::Size, Some(md)) => md.len() as i64,
+                        (_, Some(md)) => md.mtime(),
+                    };
+                    (k, id)
+                })
+                .collect();
+            // Stable, so equal keys stay in name order.
+            keyed.par_sort_by_key(|&(k, _)| k);
+            *ids = keyed.into_iter().map(|(_, id)| id).collect();
+        }
+    }
+    if desc {
+        ids.reverse();
+    }
+    None
 }
 
 fn input_colors(c: Colors) -> InputColors {
@@ -1005,6 +1199,8 @@ fn open_window(shared: Arc<Shared>, tx: Sender<Msg>, quit2: Rc<Cell<bool>>, cx: 
                         dialog: None,
                         title: String::new(),
                         dark: false,
+                        sort_note: None,
+                        drag: None,
                         _subscriptions: vec![
                             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
                             on_change,

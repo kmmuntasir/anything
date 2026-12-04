@@ -76,6 +76,8 @@ gnome-extensions enable ubuntu-appindicators@ubuntu.com
 | Esc or ✕                    | Hide (see Settings)                               |
 | F5                          | Rescan now                                        |
 | Ctrl+Q                      | Quit (also in the tray menu)                      |
+| Click a column header       | Sort by it; click again to reverse                |
+| Drag a header's right edge  | Resize the column                                 |
 
 Running `anything` while it is already running toggles the window, so you can also
 bind that command to a key in any desktop that has no GlobalShortcuts portal.
@@ -127,6 +129,8 @@ File icons come from your desktop icon theme, chosen by file extension.
 
 - Without a token (e.g. the plain `anything` command run from a terminal), GNOME
   Wayland may only flash "Anything is ready" instead of raising the window.
-- There is no scrollbar yet (scroll with the wheel or the keyboard), and columns cannot be
-  sorted or resized.
-- Names that are not valid UTF-8 are shown with replacement characters.
+- Sorting by Size or Date Modified reads every result from disk, so it is only done for up
+  to 100,000 results; type more to narrow them down.
+- File names that are not valid UTF-8 are shown as if they were Latin-1 (the usual legacy
+  encoding on old FAT and NTFS drives); names in other legacy encodings look garbled, but
+  open and copy correctly.

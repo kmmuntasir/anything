@@ -71,7 +71,7 @@ impl Index {
     }
 
     pub fn name(&self, id: u32) -> String {
-        String::from_utf8_lossy(self.name_bytes(id)).into_owned()
+        display_name(self.name_bytes(id)).into_owned()
     }
 
     pub fn is_dir(&self, id: u32) -> bool {
@@ -129,6 +129,11 @@ impl Index {
                     })
             })
             .collect()
+    }
+
+    /// Sorts results by full path (folder, then name), ignoring case.
+    pub fn sort_by_path(&self, ids: &mut [u32]) {
+        ids.par_sort_by_cached_key(|&id| self.join(id, Self::lower_bytes));
     }
 
     /// Writes the index to `path` (via a temp file + rename, so a crash never leaves half a file).
@@ -263,11 +268,25 @@ fn mounts() -> (Vec<PathBuf>, HashSet<PathBuf>) {
     (roots, all)
 }
 
-fn lowercase(name: &[u8]) -> Vec<u8> {
-    match std::str::from_utf8(name) {
-        Ok(s) => s.to_lowercase().into_bytes(),
-        Err(_) => String::from_utf8_lossy(name).to_lowercase().into_bytes(),
+/// A file name for display. Linux names are bytes; bytes that are not valid UTF-8 (names
+/// written in a legacy encoding, e.g. on old FAT or NTFS drives) are read as Latin-1, so
+/// `caf\xE9` shows as "café" instead of "caf�". The path itself keeps the raw bytes.
+pub fn display_name(name: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(name) {
+        return s.into();
     }
+    let mut out = String::with_capacity(name.len() + 8);
+    for chunk in name.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().map(|&b| char::from(b)));
+    }
+    out.into()
+}
+
+/// The text searched without Match Case: the display name, lowercased, so what is shown is
+/// what can be found. (Match Case still compares the raw bytes.)
+fn lowercase(name: &[u8]) -> Vec<u8> {
+    display_name(name).to_lowercase().into_bytes()
 }
 
 fn walk<'s>(
@@ -355,14 +374,25 @@ mod tests {
         assert_eq!(idx.search("alpha", false, true).len(), 4); // Alpha, Beta, Report, notes.md
         assert_eq!(idx.search("alpha", false, false).len(), 1);
 
+        // A name in a legacy encoding (Latin-1 "café") is shown and found as "café", and
+        // its path keeps the original bytes.
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        std::fs::write(base.join("Alpha").join(raw), "x").unwrap();
+        let idx = scan_roots(&[base.clone()], &skip);
+        let c = idx.search("CAFÉ", false, false);
+        assert_eq!(c.len(), 1);
+        assert_eq!(idx.name(c[0]), "café.txt");
+        assert_eq!(idx.path(c[0]), base.join("Alpha").join(raw));
+
         // Results are sorted by name.
         let all: Vec<String> = idx.search("", false, false).iter().map(|&i| idx.name(i)).collect();
-        assert_eq!(all, ["Alpha", "Beta", "mnt", "notes.md", "Report Final.TXT"]);
+        assert_eq!(all, ["Alpha", "Beta", "café.txt", "mnt", "notes.md", "Report Final.TXT"]);
 
         let file = base.join("index.bin");
         idx.save(&file).unwrap();
         let loaded = Index::load(&file).unwrap();
-        assert_eq!(loaded.search("report", false, false).iter().map(|&i| loaded.path(i)).collect::<Vec<_>>(), [idx.path(r[0])]);
+        assert_eq!(loaded.search("report", false, false).iter().map(|&i| loaded.path(i)).collect::<Vec<_>>(), [base.join("Alpha/Beta/Report Final.TXT")]);
         assert_eq!(loaded.len(), idx.len());
         let data = std::fs::read(&file).unwrap();
         std::fs::write(&file, &data[..data.len() - 3]).unwrap();
