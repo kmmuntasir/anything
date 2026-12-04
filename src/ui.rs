@@ -255,18 +255,6 @@ impl SearchView {
         cx.quit();
     }
 
-    /// Shows the window in a fresh state: empty query, top of the list, input focused.
-    fn show(&mut self, token: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |input, cx| input.set_text("", cx));
-        self.open_menu = None;
-        self.dialog = None;
-        self.refocus(window, cx);
-        crate::rescan_if_stale(&self.shared, &self.tx);
-        *gpui::ACTIVATION_TOKEN.lock().unwrap() = token;
-        window.activate_window();
-        cx.notify();
-    }
-
     fn checked(&self, action: Action) -> Option<bool> {
         let s = self.settings();
         match action {
@@ -697,21 +685,22 @@ impl Render for SearchView {
                         .flex_none()
                         .items_center()
                         .bg(rgb(c.chrome))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                        .on_mouse_down(MouseButton::Left, |e, window, _| {
+                            if e.click_count == 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
                         .child(div().flex_1().px_3().text_sm().overflow_hidden().whitespace_nowrap().child(title))
-                        .child(
-                            div()
-                                .id("close")
-                                .w(px(44.))
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|d| d.bg(rgb(0xe81123)).text_color(rgb(0xffffff)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, window, _| this.hide(window)))
-                                .child("✕"),
-                        ),
+                        .child(caption_button("minimize", "─", c.hover, cx.listener(|_, _, window, _| window.minimize_window())))
+                        .child(caption_button(
+                            "maximize",
+                            if window.is_maximized() { "❐" } else { "☐" },
+                            c.hover,
+                            cx.listener(|_, _, window, _| window.zoom_window()),
+                        ))
+                        .child(caption_button("close", "✕", 0xe81123, cx.listener(|this, _, window, _| this.hide(window)))),
                 )
             })
             .child(self.render_menu_bar(c, cx))
@@ -892,21 +881,29 @@ pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> bool {
                 let handled = window.and_then(|window| {
                     window
                         .update(cx, |view, window, cx| match &msg {
-                            Msg::Toggle(token) => {
-                                if window.is_window_active() {
-                                    view.hide(window);
-                                } else {
-                                    view.show(token.clone(), window, cx);
-                                }
+                            Msg::Toggle(_) => {
+                                // Not focused (minimized, behind others, on another workspace):
+                                // close it too; below, a new window opens on this workspace.
+                                let active = window.is_window_active();
+                                view.hide(window);
+                                active
                             }
-                            Msg::Quit => view.quit(cx),
+                            Msg::Quit => {
+                                view.quit(cx);
+                                true
+                            }
                             Msg::Rescan => {
                                 crate::start_rescan(&view.shared, &view.tx);
                                 cx.notify();
+                                true
                             }
-                            Msg::IndexReady => view.reload_index(cx),
+                            Msg::IndexReady => {
+                                view.reload_index(cx);
+                                true
+                            }
                         })
                         .ok()
+                        .filter(|done| *done)
                 });
                 if handled.is_some() {
                     continue;
@@ -915,6 +912,7 @@ pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> bool {
                 window = None;
                 match msg {
                     Msg::Toggle(token) => {
+                        crate::rescan_if_stale(&shared2, &tx2);
                         *gpui::ACTIVATION_TOKEN.lock().unwrap() = token;
                         window = cx.update(|cx| open(cx)).ok();
                     }
@@ -930,6 +928,25 @@ pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> bool {
         .detach();
     });
     quit3.get()
+}
+
+fn caption_button(
+    id: &'static str,
+    glyph: &'static str,
+    hover: u32,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(44.))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |d| if id == "close" { d.bg(rgb(hover)).text_color(rgb(0xffffff)) } else { d.bg(rgb(hover)) })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .child(glyph)
 }
 
 /// Remembers where the window is, for the next open.
@@ -948,6 +965,8 @@ fn open_window(shared: Arc<Shared>, tx: Sender<Msg>, quit2: Rc<Cell<bool>>, cx: 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
+            // GNOME's X11 frames misplace the content of a window opened at a given position,
+            // so the window draws its own title bar.
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some(crate::APP_ID.into()),
             window_min_size: Some(size(px(400.), px(200.))),
