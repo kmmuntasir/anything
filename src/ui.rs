@@ -77,6 +77,7 @@ enum Action {
     MatchCase,
     MatchPath,
     GlobalShortcut,
+    StartWithSystem,
     SearchSyntax,
     About,
 }
@@ -112,6 +113,7 @@ const MENUS: &[(&str, &[Item])] = &[
     ]),
     ("Tools", &[
         Some(("Global Shortcut…", "", Action::GlobalShortcut)),
+        Some(("Start with System", "", Action::StartWithSystem)),
     ]),
     ("Help", &[
         Some(("Search Syntax", "", Action::SearchSyntax)),
@@ -286,6 +288,7 @@ impl SearchView {
             Action::SetTheme(t) => Some(s.theme == t),
             Action::MatchCase => Some(s.match_case),
             Action::MatchPath => Some(s.match_path),
+            Action::StartWithSystem => Some(crate::autostart::enabled()),
             _ => None,
         }
     }
@@ -321,6 +324,7 @@ impl SearchView {
                 self.search(cx);
             }
             Action::GlobalShortcut => self.set_dialog(Some(Dialog::Shortcut), window, cx),
+            Action::StartWithSystem => crate::autostart::set(!crate::autostart::enabled()),
             Action::SearchSyntax => self.set_dialog(Some(Dialog::Syntax), window, cx),
             Action::About => self.set_dialog(Some(Dialog::About), window, cx),
         }

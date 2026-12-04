@@ -17,7 +17,7 @@ install -Dm755 target/release/anything "$ROOT/usr/bin/anything"
 install -Dm644 assets/logo.svg "$ROOT/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
 scripts/desktop-entry.sh /usr/bin/anything "" \
   | install -Dm644 /dev/stdin "$ROOT/usr/share/applications/$APP_ID.desktop"
-# Start in the tray at login, for every user (each can turn it off in their startup apps).
+# Start in the tray at login, for every user (each can turn it off in Tools → Start with System).
 scripts/desktop-entry.sh /usr/bin/anything "--background" \
   | install -Dm644 /dev/stdin "$ROOT/etc/xdg/autostart/$APP_ID.desktop"
 install -Dm644 README.md "$ROOT/usr/share/doc/anything/README.md"

@@ -20,7 +20,7 @@ echo "deb [arch=amd64 signed-by=/usr/share/keyrings/anything-archive-keyring.gpg
 sudo apt update
 ```
 
-Install, then start **Anything** from the app menu (it also starts in the tray at every login):
+Install, then start **Anything** from the app menu (it also starts in the tray at every login; turn that off in **Tools → Start with System**):
 
 ```sh
 sudo apt install anything
@@ -91,6 +91,7 @@ Chosen from the menus and saved in `~/.config/anything/settings`:
 - **Tools → Global Shortcut…**: press the new key combination. It needs Ctrl, Alt or Super,
   or a function key alone. On GNOME the change takes effect at once. On other desktops,
   change it in the desktop's keyboard settings.
+- **Tools → Start with System**: start in the tray at login. On by default.
 
 File icons come from your desktop icon theme, chosen by file extension.
 

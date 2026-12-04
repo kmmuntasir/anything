@@ -3,6 +3,7 @@
 //! Running the binary while an instance is already running toggles that instance's window
 //! (this is what the global shortcut runs). `--background` starts it in the tray only.
 
+mod autostart;
 mod hotkey;
 mod icons;
 mod index;

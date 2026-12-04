@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.0] - 2026-12-05
+
+- Tools → Start with System: turn starting in the tray at login on or off. On by default.
+
 ## [0.1.0] - 2026-12-05
 
 First release.
