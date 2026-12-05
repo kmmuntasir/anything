@@ -2,9 +2,22 @@
 
 # Anything
 
+[![Release](https://img.shields.io/github/v/release/kmmuntasir/anything)](https://github.com/kmmuntasir/anything/releases/latest)
+[![Release workflow](https://github.com/kmmuntasir/anything/actions/workflows/release.yml/badge.svg)](https://github.com/kmmuntasir/anything/actions/workflows/release.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+
 An instant file-name search for Ubuntu, inspired by voidtools Everything: it sits in the system
 tray, opens with a global shortcut, and finds files and folders by name as you type. It is written in Rust with
 [GPUI](https://www.gpui.rs/).
+
+<p align="center">
+  <img src="assets/screenshots/search-results.png" alt="Anything showing search results in dark mode" width="800">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/view-menu.png" alt="The View menu with System, Light and Dark themes" width="49%">
+  <img src="assets/screenshots/desktop.jpg" alt="Anything snapped to half of a 1920×1080 desktop" width="49%">
+</p>
 
 ## Install
 
@@ -73,11 +86,12 @@ gnome-extensions enable ubuntu-appindicators@ubuntu.com
 | Ctrl+Enter or double-click path | Open the containing folder with the item selected |
 | Ctrl+Shift+C                | Copy the full path                                |
 | Ctrl+I / Ctrl+U             | Toggle Match Case / Match Path                    |
-| Esc or ✕                    | Hide (see Settings)                               |
+| Esc or ✕                    | Hide the window (Anything stays in the tray)      |
 | F5                          | Rescan now                                        |
 | Ctrl+Q                      | Quit (also in the tray menu)                      |
 | Click a column header       | Sort by it; click again to reverse                |
 | Drag a header's right edge  | Resize the column                                 |
+| Drag a window edge or corner | Resize the window                                |
 
 Running `anything` while it is already running toggles the window, so you can also
 bind that command to a key in any desktop that has no GlobalShortcuts portal.
@@ -92,6 +106,8 @@ Chosen from the menus and saved in `~/.config/anything/settings`:
   or a function key alone. On GNOME the change takes effect at once. On other desktops,
   change it in the desktop's keyboard settings.
 - **Tools → Start with System**: start in the tray at login. On by default.
+
+The window size and position, column widths and sort order are remembered there too.
 
 File icons come from your desktop icon theme, chosen by file extension.
 
@@ -135,3 +151,15 @@ File icons come from your desktop icon theme, chosen by file extension.
 - File names that are not valid UTF-8 are shown as if they were Latin-1 (the usual legacy
   encoding on old FAT and NTFS drives); names in other legacy encodings look garbled, but
   open and copy correctly.
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), and
+please follow the [Code of Conduct](CODE_OF_CONDUCT.md). Report security problems as described
+in [SECURITY.md](SECURITY.md).
+
+## License
+
+[GPL-3.0-or-later](LICENSE). The vendored crates keep their own licenses (GPUI: Apache-2.0;
+xattr: MIT or Apache-2.0). `src/text_input.rs` is adapted from GPUI's `examples/input.rs`
+(Apache-2.0).

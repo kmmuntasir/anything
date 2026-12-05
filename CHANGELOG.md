@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1] - 2026-12-05
+
+- Resize the window from any edge or corner. The edges now show a resize cursor, and the
+  scrollbar and title bar no longer block the drag.
+- In a narrow window, columns that do not fit are cut off instead of pushing the scrollbar
+  out of the window.
+
 ## [0.2.0] - 2026-12-05
 
 - Tools → Start with System: turn starting in the tray at login on or off. On by default.

@@ -4,50 +4,225 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Anything: instant file search for Linux</title>
+<meta name="description" content="Find any file or folder by name, instantly. A tray app for Linux in the spirit of voidtools Everything, written in Rust.">
+<meta property="og:title" content="Anything: instant file search for Linux">
+<meta property="og:description" content="Find any file or folder by name, instantly. Lives in the tray, opens with a global shortcut.">
+<meta property="og:image" content="https://kmmuntasir.github.io/anything/social-preview.png">
+<meta property="og:url" content="https://kmmuntasir.github.io/anything/">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <style>
-  :root { color-scheme: light dark; --accent: #1a8fd0; }
-  body { font: 16px/1.6 system-ui, sans-serif; max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; }
-  header { text-align: center; }
-  header img { width: 128px; height: 128px; }
-  h1 { margin: .25rem 0 0; font-size: 2.4rem; }
-  .tag { margin: 0 0 2rem; opacity: .8; }
-  h2 { border-bottom: 2px solid var(--accent); padding-bottom: .2rem; margin-top: 2.2rem; }
-  pre { background: rgba(127,127,127,.12); padding: .9rem 1rem; border-radius: 8px; overflow-x: auto; font-size: .9rem; }
+  :root {
+    --bg: #f6f8fb; --surface: #ffffff; --text: #16202e; --muted: #556275; --border: #dfe5ee;
+    --accent: #1a8fd0; --accent-soft: #e3f2fb; --code-bg: #0f1a2b; --code-text: #dce8f5;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b1424; --surface: #111d31; --text: #e8f0fa; --muted: #9fb2c9; --border: #22324b;
+      --accent: #5bb6f0; --accent-soft: #12304d; --code-bg: #08111f; --code-text: #dce8f5;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 17px/1.6 "Inter", "Ubuntu", "Cantarell", system-ui, sans-serif; background: var(--bg); color: var(--text); }
   a { color: var(--accent); }
-  footer { margin-top: 3rem; font-size: .9rem; opacity: .7; text-align: center; }
+  .wrap { max-width: 68rem; margin: 0 auto; padding-inline: 1.25rem; }
+
+  /* Hero: always dark, like the app and the social card. */
+  .hero {
+    color: #fff; text-align: center; padding-block: 4.5rem 0; overflow: hidden; position: relative;
+    background:
+      radial-gradient(60rem 36rem at 15% 10%, #1f4f86 0%, transparent 60%),
+      radial-gradient(50rem 30rem at 100% 100%, #3b2a7a 0%, transparent 60%),
+      #0b1424;
+  }
+  .hero::before {
+    content: ""; position: absolute; inset: 0; opacity: .5; pointer-events: none;
+    background-image:
+      radial-gradient(1.2px 1.2px at 20px 30px, #fff9, transparent),
+      radial-gradient(1px 1px at 140px 90px, #fff7, transparent),
+      radial-gradient(1.4px 1.4px at 220px 170px, #fff8, transparent),
+      radial-gradient(1px 1px at 70px 210px, #fff6, transparent);
+    background-size: 280px 240px;
+  }
+  .hero > * { position: relative; }
+  .hero img.logo { width: 120px; height: 120px; filter: drop-shadow(0 12px 30px #0009); }
+  .hero h1 { margin: .5rem 0 0; font-size: clamp(2.6rem, 7vw, 4.2rem); line-height: 1.05; letter-spacing: -.03em; }
+  .hero .tag { margin: .9rem auto 0; max-width: 38rem; font-size: 1.2rem; color: #c9dcf2; }
+  .badge {
+    display: inline-flex; gap: .5rem; align-items: center; margin-top: 1.4rem; padding: .3rem .9rem;
+    border: 1px solid #ffffff33; border-radius: 99px; background: #ffffff12; font-size: .9rem; color: #dce9f8;
+  }
+  .badge b { color: #7cc4ff; }
+  .cta { display: flex; flex-wrap: wrap; gap: .8rem; justify-content: center; margin-top: 1.8rem; }
+  .btn {
+    display: inline-block; padding: .75rem 1.4rem; border-radius: 10px; font-weight: 600; text-decoration: none;
+    border: 1px solid #ffffff33; color: #fff; background: #ffffff14;
+  }
+  .btn.primary { background: #1a8fd0; border-color: #1a8fd0; }
+  .btn:hover { filter: brightness(1.12); }
+  .shot { margin: 3rem auto 0; max-width: 60rem; }
+  .shot img {
+    display: block; width: 100%; height: auto; border-radius: 10px 10px 0 0;
+    border: 1px solid #ffffff22; border-bottom: 0; box-shadow: 0 -10px 60px #0008;
+  }
+
+  section { padding-block: 4rem 0; }
+  h2 { font-size: 1.9rem; margin: 0 0 .4rem; letter-spacing: -.01em; }
+  .lead { color: var(--muted); margin: 0 0 2rem; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1rem; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 1.3rem 1.4rem; }
+  .card h3 { margin: 0 0 .35rem; font-size: 1.05rem; }
+  .card p { margin: 0; color: var(--muted); font-size: .95rem; }
+  .card .ic { font-size: 1.5rem; line-height: 1; display: block; margin-bottom: .6rem; }
+
+  .gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; }
+  .gallery figure { margin: 0; }
+  .gallery img { width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); display: block; }
+  .gallery figcaption { color: var(--muted); font-size: .9rem; margin-top: .5rem; text-align: center; }
+
+  .step { display: grid; grid-template-columns: 2.2rem 1fr; gap: .2rem 1rem; margin-bottom: 1.6rem; }
+  .step .n {
+    width: 2.2rem; height: 2.2rem; border-radius: 50%; background: var(--accent-soft); color: var(--accent);
+    display: grid; place-items: center; font-weight: 700;
+  }
+  .step h3 { margin: .2rem 0 .5rem; font-size: 1.1rem; }
+  .step > div { min-width: 0; }
+  .code { position: relative; }
+  pre {
+    margin: 0; background: var(--code-bg); color: var(--code-text); padding: 1rem 1.1rem; padding-right: 4.5rem;
+    border-radius: 10px; overflow-x: auto; font-size: .88rem; line-height: 1.55;
+  }
+  .copy {
+    position: absolute; top: .55rem; right: .55rem; font: inherit; font-size: .8rem; cursor: pointer;
+    background: #ffffff1a; color: #dce8f5; border: 1px solid #ffffff2a; border-radius: 6px; padding: .2rem .6rem;
+  }
+  .copy:hover { background: #ffffff2e; }
+  .note { color: var(--muted); font-size: .95rem; }
+
+  .keys { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+  .keys td { padding: .65rem 1rem; border-top: 1px solid var(--border); vertical-align: top; }
+  .keys tr:first-child td { border-top: 0; }
+  .keys td:first-child { white-space: nowrap; width: 1%; }
+  kbd {
+    font: .85rem ui-monospace, "JetBrains Mono", monospace; padding: .1rem .45rem; border-radius: 5px;
+    border: 1px solid var(--border); border-bottom-width: 2px; background: var(--bg);
+  }
+  .table-wrap { overflow-x: auto; }
+
+  footer { margin-top: 4.5rem; padding-block: 2rem; border-top: 1px solid var(--border); color: var(--muted); font-size: .9rem; text-align: center; }
+  footer a { color: inherit; }
 </style>
 </head>
 <body>
-<header>
-  <img src="logo.svg" alt="Anything logo">
-  <h1>Anything</h1>
-  <p class="tag">Find any file or folder by name, instantly. Lives in the tray, opens with a global shortcut.</p>
+
+<header class="hero">
+  <div class="wrap">
+    <img class="logo" src="logo.svg" alt="Anything logo">
+    <h1>Anything</h1>
+    <p class="tag">Find any file or folder by name, instantly. It lives in the tray and opens with a global shortcut, in the spirit of Everything on Windows.</p>
+    <div class="badge">Latest version <b>v__VERSION__</b> · released __DATE__</div>
+    <div class="cta">
+      <a class="btn primary" href="#install">Install with APT</a>
+      <a class="btn" href="https://github.com/kmmuntasir/anything/releases/download/v__VERSION__/anything___VERSION___amd64.deb">Download .deb</a>
+      <a class="btn" href="https://github.com/kmmuntasir/anything">View on GitHub</a>
+    </div>
+    <div class="shot">
+      <img src="screenshots/search-results.png" width="1165" height="682" alt="Anything showing search results in dark mode">
+    </div>
+  </div>
 </header>
 
-<h2>Install (Ubuntu, Debian, Linux Mint; amd64)</h2>
-<p>One-time setup:</p>
-<pre>curl -fsSL https://kmmuntasir.github.io/anything/anything-archive-keyring.gpg \
+<main class="wrap">
+  <section>
+    <h2>Fast because it only does one thing</h2>
+    <p class="lead">Anything keeps the names of every file on your local drives in memory and searches them as you type.</p>
+    <div class="grid">
+      <div class="card"><span class="ic">⚡</span><h3>Results as you type</h3><p>About 2 million files search in under 10 ms. No waiting, no search button.</p></div>
+      <div class="card"><span class="ic">⌨️</span><h3>One shortcut away</h3><p><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> shows and hides the window from anywhere. Change it in Tools → Global Shortcut.</p></div>
+      <div class="card"><span class="ic">💽</span><h3>All your drives</h3><p>ext4, NTFS, FAT, exFAT, Btrfs, XFS and F2FS, indexed in parallel and cached, so it is ready right after login.</p></div>
+      <div class="card"><span class="ic">🔎</span><h3>Simple, precise queries</h3><p><code>foo bar</code> finds names with both words. A term with <code>/</code> matches the full path. Match Case and Match Path are one key away.</p></div>
+      <div class="card"><span class="ic">📂</span><h3>Open or reveal</h3><p>Enter opens the file. <kbd>Ctrl</kbd>+<kbd>Enter</kbd> opens its folder in your file manager with the file selected.</p></div>
+      <div class="card"><span class="ic">🌗</span><h3>Feels at home</h3><p>Follows your light or dark style, uses your icon theme, and remembers its size, position, columns and sort order.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Screenshots</h2>
+    <p class="lead">Classic menus, sortable and resizable columns, and a status bar with the details of the selected file.</p>
+    <div class="gallery">
+      <figure><img src="screenshots/view-menu.png" width="1165" height="682" loading="lazy" alt="The View menu with System, Light and Dark themes"><figcaption>System, Light and Dark themes</figcaption></figure>
+      <figure><img src="screenshots/desktop.jpg" width="1920" height="1080" loading="lazy" alt="Anything snapped to half of a desktop"><figcaption>Snapped next to your work</figcaption></figure>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install</h2>
+    <p class="lead">For Ubuntu, Debian, Linux Mint and other Debian-based distributions on amd64. The APT repository is signed, and <code>apt upgrade</code> keeps Anything up to date.</p>
+
+    <div class="step"><span class="n">1</span><div>
+      <h3>Add the repository (once)</h3>
+      <div class="code"><pre>curl -fsSL https://kmmuntasir.github.io/anything/anything-archive-keyring.gpg \
   | sudo gpg --dearmor -o /usr/share/keyrings/anything-archive-keyring.gpg
 echo "deb [arch=amd64 signed-by=/usr/share/keyrings/anything-archive-keyring.gpg] https://kmmuntasir.github.io/anything stable main" \
   | sudo tee /etc/apt/sources.list.d/anything.list
-sudo apt update</pre>
-<p>Install, then start <b>Anything</b> from the app menu:</p>
-<pre>sudo apt install anything</pre>
-<p>Upgrade:</p>
-<pre>sudo apt update &amp;&amp; sudo apt upgrade</pre>
-<p>Uninstall:</p>
-<pre>sudo apt remove anything
-sudo rm /etc/apt/sources.list.d/anything.list /usr/share/keyrings/anything-archive-keyring.gpg</pre>
+sudo apt update</pre><button class="copy" type="button">Copy</button></div>
+    </div></div>
 
-<h2>Use</h2>
-<p>Press <b>Ctrl+Alt+Space</b> (GNOME asks you to confirm it the first time; change it in
-Tools → Global Shortcut…), type part of a name, press Enter to open, Ctrl+Enter or double-click
-the path to show it in its folder. On Ubuntu, the tray icon needs the
-<i>Ubuntu AppIndicators</i> extension enabled.</p>
+    <div class="step"><span class="n">2</span><div>
+      <h3>Install</h3>
+      <div class="code"><pre>sudo apt install anything</pre><button class="copy" type="button">Copy</button></div>
+      <p class="note">Start <b>Anything</b> from the app menu. It also starts in the tray at every login; turn that off in Tools → Start with System. GNOME asks you to confirm the global shortcut the first time.</p>
+    </div></div>
+
+    <div class="step"><span class="n">3</span><div>
+      <h3>On Ubuntu, show the tray icon</h3>
+      <div class="code"><pre>gnome-extensions enable ubuntu-appindicators@ubuntu.com</pre><button class="copy" type="button">Copy</button></div>
+    </div></div>
+
+    <p class="note">Uninstall with <code>sudo apt remove anything</code>, then remove the repository with
+    <code>sudo rm /etc/apt/sources.list.d/anything.list /usr/share/keyrings/anything-archive-keyring.gpg</code>.
+    To build from source, see the <a href="https://github.com/kmmuntasir/anything#from-source-current-user-only">README</a>.</p>
+  </section>
+
+  <section>
+    <h2>Keys</h2>
+    <p class="lead">Everything works from the keyboard.</p>
+    <div class="table-wrap"><table class="keys">
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd></td><td>Show or hide the window</td></tr>
+      <tr><td><kbd>↑</kbd> <kbd>↓</kbd> <kbd>PgUp</kbd> <kbd>PgDn</kbd></td><td>Move the selection</td></tr>
+      <tr><td><kbd>Enter</kbd></td><td>Open the item</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Open the containing folder with the item selected</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd></td><td>Copy the full path</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>I</kbd> / <kbd>Ctrl</kbd>+<kbd>U</kbd></td><td>Toggle Match Case / Match Path</td></tr>
+      <tr><td><kbd>F5</kbd></td><td>Rescan now</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>Hide the window (Anything stays in the tray)</td></tr>
+      <tr><td><kbd>Alt</kbd>+<kbd>F</kbd> / <kbd>E</kbd> / <kbd>V</kbd> / <kbd>S</kbd> / <kbd>T</kbd> / <kbd>H</kbd></td><td>Open a menu</td></tr>
+    </table></div>
+  </section>
+</main>
 
 <footer>
-  <a href="https://github.com/kmmuntasir/anything">Source code and releases on GitHub</a> · GPL-3.0
+  <div class="wrap">
+    Free and open source under GPL-3.0 ·
+    <a href="https://github.com/kmmuntasir/anything">Source</a> ·
+    <a href="https://github.com/kmmuntasir/anything/releases">Releases</a> ·
+    <a href="https://github.com/kmmuntasir/anything/blob/main/CHANGELOG.md">Changelog</a> ·
+    <a href="https://github.com/kmmuntasir/anything/issues">Report a bug</a>
+  </div>
 </footer>
+
+<script>
+  for (const b of document.querySelectorAll(".copy")) {
+    b.addEventListener("click", async () => {
+      const text = b.previousElementSibling.textContent;
+      try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; }
+      catch { b.textContent = "Select and copy"; }
+      setTimeout(() => (b.textContent = "Copy"), 1600);
+    });
+  }
+</script>
 </body>
 </html>

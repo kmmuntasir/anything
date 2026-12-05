@@ -84,7 +84,9 @@ jobs:
           mkdir -p apt-repo/pool/main apt-repo/dists/stable/main/binary-amd64
           cp gh-pages/pool/main/*.deb apt-repo/pool/main/ 2>/dev/null || true
           cp dist/*.deb apt-repo/pool/main/
-          cp anything-archive-keyring.gpg pages/index.html assets/logo.svg apt-repo/
+          cp -r anything-archive-keyring.gpg assets/logo.svg assets/social-preview.png assets/screenshots apt-repo/
+          sed -e "s/__VERSION__/${{ steps.version.outputs.version }}/g" -e "s/__DATE__/$(date -u '+%-d %B %Y')/g" \
+            pages/index.html > apt-repo/index.html
 
           cd apt-repo
           dpkg-scanpackages --arch amd64 pool/ > dists/stable/main/binary-amd64/Packages

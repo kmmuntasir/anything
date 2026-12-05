@@ -10,8 +10,8 @@ use crate::{APP_NAME, Msg, Shared};
 use async_channel::{Receiver, Sender};
 use gpui::{
     App, Application, Bounds, ClickEvent, ClipboardItem, Context, Decorations, Entity, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ResizeEdge, ScrollStrategy,
-    Size, Subscription, Task, UniformListScrollHandle, Window, WindowAppearance,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ResizeEdge, ScrollStrategy,
+    Subscription, Task, UniformListScrollHandle, Window, WindowAppearance,
     WindowBounds, WindowDecorations, WindowOptions, anchored, deferred, div, img, prelude::*, px,
     rgb, rgba, size, uniform_list,
 };
@@ -800,12 +800,9 @@ impl Render for SearchView {
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     if this.open_menu.is_some() {
                         this.set_menu(None, window, cx);
-                    }
-                    if let Some(edge) = resize_edge(ev.position, window.viewport_size()) {
-                        window.start_window_resize(edge);
                     }
                 }),
             )
@@ -877,10 +874,18 @@ impl Render for SearchView {
                     .text_sm()
                     .border_b_1()
                     .border_color(rgb(c.border))
-                    .child(header(0, SortKey::Name, "Name", cx))
-                    .child(header(1, SortKey::Path, "Path", cx))
-                    .child(header(2, SortKey::Size, "Size", cx).justify_end())
-                    .child(header(3, SortKey::Date, "Date Modified", cx))
+                    // Columns wider than the window are clipped, so the scrollbar keeps its place.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(header(0, SortKey::Name, "Name", cx))
+                            .child(header(1, SortKey::Path, "Path", cx))
+                            .child(header(2, SortKey::Size, "Size", cx).justify_end())
+                            .child(header(3, SortKey::Date, "Date Modified", cx)),
+                    )
                     .child(div().flex_none().w(px(SCROLLBAR_W))),
             )
             .child(
@@ -898,6 +903,7 @@ impl Render for SearchView {
                         )
                         .track_scroll(self.scroll.clone())
                         .flex_1()
+                        .min_w_0()
                         .h_full(),
                     )
                     .child(scrollbar),
@@ -917,6 +923,11 @@ impl Render for SearchView {
                     .child(div().flex_none().child(count)),
             )
             .when_some(self.dialog, |d, dialog| d.child(self.render_dialog(dialog, c, cx)))
+            // Last, so the handles sit above the title bar, scrollbar and dialogs.
+            .when(
+                matches!(window.window_decorations(), Decorations::Client { .. }) && !window.is_maximized(),
+                |d| d.children(RESIZE_EDGES.map(resize_handle)),
+            )
     }
 }
 
@@ -966,19 +977,36 @@ fn kb(len: u64) -> String {
     format!("{} KB", group(len.div_ceil(1024)))
 }
 
-fn resize_edge(pos: Point<Pixels>, size: Size<Pixels>) -> Option<ResizeEdge> {
-    let m = px(5.);
-    let (l, r, t, b) = (pos.x < m, pos.x > size.width - m, pos.y < m, pos.y > size.height - m);
-    Some(match (l, r, t, b) {
-        (true, _, true, _) => ResizeEdge::TopLeft,
-        (_, true, true, _) => ResizeEdge::TopRight,
-        (true, _, _, true) => ResizeEdge::BottomLeft,
-        (_, true, _, true) => ResizeEdge::BottomRight,
-        (true, ..) => ResizeEdge::Left,
-        (_, true, ..) => ResizeEdge::Right,
-        (_, _, true, _) => ResizeEdge::Top,
-        (.., true) => ResizeEdge::Bottom,
-        _ => return None,
+const RESIZE_EDGES: [ResizeEdge; 8] = [
+    ResizeEdge::Top,
+    ResizeEdge::Bottom,
+    ResizeEdge::Left,
+    ResizeEdge::Right,
+    ResizeEdge::TopLeft,
+    ResizeEdge::TopRight,
+    ResizeEdge::BottomLeft,
+    ResizeEdge::BottomRight,
+];
+
+/// An invisible strip along one window edge (or a square at a corner) that shows the resize
+/// cursor and resizes the window; the window draws its own frame, so nothing else does.
+fn resize_handle(edge: ResizeEdge) -> gpui::Div {
+    use gpui::CursorStyle as C;
+    let (e, k) = (px(5.), px(10.)); // edge thickness, corner size
+    let d = div().absolute().occlude();
+    let (d, cursor) = match edge {
+        ResizeEdge::Top => (d.top_0().left(k).right(k).h(e), C::ResizeUpDown),
+        ResizeEdge::Bottom => (d.bottom_0().left(k).right(k).h(e), C::ResizeUpDown),
+        ResizeEdge::Left => (d.left_0().top(k).bottom(k).w(e), C::ResizeLeftRight),
+        ResizeEdge::Right => (d.right_0().top(k).bottom(k).w(e), C::ResizeLeftRight),
+        ResizeEdge::TopLeft => (d.top_0().left_0().size(k), C::ResizeUpLeftDownRight),
+        ResizeEdge::BottomRight => (d.bottom_0().right_0().size(k), C::ResizeUpLeftDownRight),
+        ResizeEdge::TopRight => (d.top_0().right_0().size(k), C::ResizeUpRightDownLeft),
+        ResizeEdge::BottomLeft => (d.bottom_0().left_0().size(k), C::ResizeUpRightDownLeft),
+    };
+    d.cursor(cursor).on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        cx.stop_propagation();
+        window.start_window_resize(edge);
     })
 }
 
