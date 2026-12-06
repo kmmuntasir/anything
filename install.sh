@@ -22,6 +22,8 @@ rm -f "$APPS/local.Anything.desktop" "$HOME/.config/autostart/local.Anything.des
 if [[ "${1:-}" == "--uninstall" ]]; then
   rm -f "$BIN" "$DESKTOP" "$AUTOSTART" "$ICON"
   rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/anything" "${XDG_CONFIG_HOME:-$HOME/.config}/anything"
+  # A stale cache still lists the removed icon, which hides the one from the .deb package.
+  gtk-update-icon-cache -qtf "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
   echo "Uninstalled."
   exit 0
 fi
