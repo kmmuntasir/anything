@@ -7,6 +7,7 @@ mod autostart;
 mod hotkey;
 mod icons;
 mod index;
+mod query;
 mod settings;
 mod text_input;
 mod ui;

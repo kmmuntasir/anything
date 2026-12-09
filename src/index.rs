@@ -1,6 +1,5 @@
 //! In-memory file name index: one entry per file/dir, names in byte arenas, parents by id.
 
-use memchr::memmem::Finder;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -10,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const NO_PARENT: u32 = u32::MAX;
-const MAGIC: &[u8] = b"EVLIDX01";
+const MAGIC: &[u8] = b"EVLIDX02";
 const ENTRY_BYTES: usize = 17;
 
 /// File systems that get indexed. `fuseblk` is how ntfs-3g mounts NTFS.
@@ -105,28 +104,26 @@ impl Index {
         self.path(self.entries[id as usize].parent)
     }
 
-    /// Space-separated terms must all match (AND). A term containing '/', or every term when
-    /// `match_path` is set, is matched against the full path; other terms against the name.
+    /// Parses the query (see [`crate::query`]) and keeps the entries every term accepts,
+    /// in name order. A term containing '/' is matched against the full path; `parent:`
+    /// against the containing folder; `ext:` against the extension; `-term` excludes.
     pub fn search(&self, query: &str, match_case: bool, match_path: bool) -> Vec<u32> {
-        let q = if match_case { query.to_string() } else { query.to_lowercase() };
-        let part: fn(&Self, u32) -> &[u8] = if match_case { Self::name_bytes } else { Self::lower_bytes };
-        let (path_terms, name_terms): (Vec<&str>, Vec<&str>) =
-            q.split_whitespace().partition(|t| match_path || t.contains('/'));
-        if path_terms.is_empty() && name_terms.is_empty() {
+        let q = crate::query::Query::parse(query, match_case, match_path);
+        if q.is_empty() {
             return self.order.clone();
         }
-        let name_f: Vec<Finder> = name_terms.iter().map(Finder::new).collect();
-        let path_f: Vec<Finder> = path_terms.iter().map(Finder::new).collect();
+        let part: fn(&Self, u32) -> &[u8] = if match_case { Self::name_bytes } else { Self::lower_bytes };
         self.order
             .par_iter()
             .copied()
             .filter(|&id| {
                 let n = part(self, id);
-                name_f.iter().all(|f| f.find(n).is_some())
-                    && (path_f.is_empty() || {
-                        let p = self.join(id, part);
-                        path_f.iter().all(|f| f.find(&p).is_some())
-                    })
+                if q.needs_path {
+                    let p = self.join(id, part);
+                    q.matches(n, Some(&p))
+                } else {
+                    q.matches(n, None)
+                }
             })
             .collect()
     }
@@ -324,7 +321,11 @@ pub fn scan_roots(roots: &[PathBuf], skip: &HashSet<PathBuf>) -> Index {
     let idx = Mutex::new(Index::default());
     rayon::scope(|s| {
         for root in roots {
-            let id = idx.lock().unwrap().push(NO_PARENT, root.as_os_str().as_bytes(), b"", true);
+            // The root's lowercased name keeps the mount path, so case-insensitive path
+            // terms can match from the start of the path.
+            let name = root.as_os_str().as_bytes();
+            let lower = lowercase(name);
+            let id = idx.lock().unwrap().push(NO_PARENT, name, &lower, true);
             let (idx, path) = (&idx, root.clone());
             s.spawn(move |s| walk(s, idx, skip, path, id));
         }
@@ -399,6 +400,50 @@ mod tests {
         assert!(Index::load(&file).is_err());
 
         assert_eq!(unescape(r"/media/a\040b"), PathBuf::from("/media/a b"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn query_syntax() {
+        let base = std::env::temp_dir().join(format!("evl-query-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Alpha/Beta")).unwrap();
+        std::fs::create_dir_all(base.join("Gamma")).unwrap();
+        std::fs::write(base.join("Alpha/Beta/Report Final.TXT"), "x").unwrap();
+        std::fs::write(base.join("Alpha/notes.md"), "x").unwrap();
+        std::fs::write(base.join("Alpha/readme.txt"), "x").unwrap();
+        std::fs::write(base.join("Gamma/data.csv"), "x").unwrap();
+        let idx = scan_roots(&[base.clone()], &HashSet::new());
+        // Alpha, Beta, Report Final.TXT, notes.md, readme.txt, Gamma, data.csv.
+        assert_eq!(idx.len(), 7);
+
+        let names = |q: &str| -> Vec<String> {
+            idx.search(q, false, false).iter().map(|&i| idx.name(i)).collect()
+        };
+
+        // A path term narrows to a folder and its subfolders (the Everything example).
+        assert_eq!(names(&format!("{}/Alpha/ Report", base.display())), ["Report Final.TXT"]);
+        // parent: matches the containing folder's path. Without the trailing slash, folders
+        // whose path contains the needle match too; with it, only entries below the folder.
+        assert_eq!(names(&format!("parent:{}/Alpha", base.display())), ["Beta", "notes.md", "readme.txt", "Report Final.TXT"]);
+        assert_eq!(names(&format!("parent:{}/Alpha/", base.display())), ["Report Final.TXT"]);
+
+        // ext: filter, with alternatives (results come in name order).
+        assert_eq!(names("ext:txt"), ["readme.txt", "Report Final.TXT"]);
+        assert_eq!(names("ext:txt|md|csv"), ["data.csv", "notes.md", "readme.txt", "Report Final.TXT"]);
+        // Negation excludes; a lone negation keeps everything else.
+        assert_eq!(names("-beta").len(), 6);
+        assert!(!names("-beta").contains(&"Beta".to_string()));
+        assert!(!names("-ext:txt").contains(&"Report Final.TXT".to_string()));
+
+        // Quoted phrases and wildcards.
+        assert_eq!(names("\"report final\""), ["Report Final.TXT"]);
+        assert_eq!(names("*.csv"), ["data.csv"]);
+        assert_eq!(names("?otes.md"), ["notes.md"]); // wildcards match the whole name
+
+        // Match Path still sends plain terms against the full path.
+        assert_eq!(idx.search("gamma data", false, true).len(), 1); // only data.csv is under Gamma
+
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

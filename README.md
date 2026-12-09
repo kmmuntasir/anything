@@ -80,10 +80,16 @@ gnome-extensions enable ubuntu-appindicators@ubuntu.com
 | Ctrl+A, Ctrl+C / X / V, Ctrl+Z / Y | Select all, copy, cut, paste, undo, redo in the search box |
 | Mouse drag, double-click, triple-click in the box | Select text, a word, all text |
 | `foo bar`                   | Names containing both `foo` and `bar`             |
+| `"foo bar"`                 | A quoted phrase, spaces included                  |
 | `music/ flac`               | A term with `/` is matched against the full path  |
+| `parent:Music/ flac`        | Only under folders whose path contains `Music/`   |
+| `ext:mp3\|ogg`              | Only `.mp3` and `.ogg` files                      |
+| `-draft`                    | Exclude names containing `draft`                  |
+| `*.rs`, `?ook`              | `*` any text, `?` one character (whole name)      |
 | Up / Down / PgUp / PgDn     | Move the selection                                |
 | Enter or double-click row   | Open the item                                     |
 | Ctrl+Enter or double-click path | Open the containing folder with the item selected |
+| Right-click a row           | Its context menu (Open, Open Containing Folder, Copy Name, Copy Full Path) |
 | Ctrl+Shift+C                | Copy the full path                                |
 | Ctrl+I / Ctrl+U             | Toggle Match Case / Match Path                    |
 | Esc or ✕                    | Hide the window (Anything stays in the tray)      |

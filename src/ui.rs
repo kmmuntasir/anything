@@ -10,8 +10,8 @@ use crate::{APP_NAME, Msg, Shared};
 use async_channel::{Receiver, Sender};
 use gpui::{
     App, Application, Bounds, ClickEvent, ClipboardItem, Context, Decorations, Entity, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ResizeEdge, ScrollStrategy,
-    Subscription, Task, UniformListScrollHandle, Window, WindowAppearance,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ResizeEdge,
+    ScrollStrategy, Size, Subscription, Task, UniformListScrollHandle, Window, WindowAppearance,
     WindowBounds, WindowDecorations, WindowOptions, anchored, deferred, div, img, prelude::*, px,
     rgb, rgba, size, uniform_list,
 };
@@ -122,10 +122,24 @@ const MENUS: &[(&str, &[Item])] = &[
 ];
 
 const SYNTAX: &str = "Type part of a file or folder name; results update as you type.\n\n\
-    foo bar      names containing both foo and bar\n\
-    music/ flac  a term with / is matched against the full path\n\n\
+    foo bar             names containing both foo and bar\n\
+    \"foo bar\"            one phrase, spaces included\n\
+    music/ flac         a term with / is matched against the full path\n\
+    parent:Music/ flac  only under folders whose path contains Music/\n\
+    ext:mp3|ogg         only .mp3 and .ogg files\n\
+    -draft              exclude names containing draft\n\
+    *.rs   ?ook         * matches any text, ? one character (whole name)\n\n\
     Search > Match Case (Ctrl+I) makes matching case-sensitive.\n\
     Search > Match Path (Ctrl+U) matches every term against the full path.";
+
+/// The right-click menu of a result row.
+const CONTEXT_ITEMS: &[Item] = &[
+    Some(("Open", "Enter", Action::Open)),
+    Some(("Open Containing Folder", "Ctrl+Enter", Action::OpenPath)),
+    None,
+    Some(("Copy Name", "", Action::CopyName)),
+    Some(("Copy Full Path", "Ctrl+Shift+C", Action::CopyPath)),
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
@@ -155,6 +169,8 @@ struct SearchView {
     open_menu: Option<usize>,
     /// Keyboard-highlighted entry of the open menu.
     menu_hl: Option<usize>,
+    /// Open right-click menu of a result row, at its position in the window.
+    context_menu: Option<Point<Pixels>>,
     dialog: Option<Dialog>,
     title: String,
     dark: bool,
@@ -233,6 +249,16 @@ impl SearchView {
     /// keyboard focus, so arrow keys drive the menu instead of the text input.
     fn set_menu(&mut self, menu: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = menu;
+        self.context_menu = None;
+        self.menu_hl = None;
+        self.refocus(window, cx);
+        cx.notify();
+    }
+
+    /// Opens or closes the right-click menu of a result row.
+    fn set_context_menu(&mut self, pos: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.context_menu = pos;
         self.menu_hl = None;
         self.refocus(window, cx);
         cx.notify();
@@ -246,7 +272,7 @@ impl SearchView {
     }
 
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open_menu.is_some() || self.dialog.is_some() {
+        if self.open_menu.is_some() || self.dialog.is_some() || self.context_menu.is_some() {
             window.focus(&self.focus);
         } else {
             window.focus(&self.input.read(cx).focus_handle);
@@ -356,21 +382,10 @@ impl SearchView {
         if let Some(menu) = self.open_menu {
             cx.stop_propagation();
             let items = MENUS[menu].1;
-            // Step over separators, wrapping around.
-            let step = |from: Option<usize>, delta: isize| {
-                let n = items.len() as isize;
-                let mut i = from.map_or(if delta > 0 { -1 } else { n }, |i| i as isize);
-                loop {
-                    i = (i + delta).rem_euclid(n);
-                    if items[i as usize].is_some() {
-                        return Some(i as usize);
-                    }
-                }
-            };
             match key {
                 "escape" => return self.set_menu(None, window, cx),
-                "down" => self.menu_hl = step(self.menu_hl, 1),
-                "up" => self.menu_hl = step(self.menu_hl, -1),
+                "down" => self.menu_hl = step_item(items, self.menu_hl, 1),
+                "up" => self.menu_hl = step_item(items, self.menu_hl, -1),
                 "left" | "right" => {
                     let d = if key == "left" { MENUS.len() - 1 } else { 1 };
                     self.open_menu = Some((menu + d) % MENUS.len());
@@ -378,6 +393,22 @@ impl SearchView {
                 }
                 "enter" => {
                     if let Some(Some((_, _, action))) = self.menu_hl.map(|i| items[i]) {
+                        return self.run_action(action, window, cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        if self.context_menu.is_some() {
+            cx.stop_propagation();
+            match key {
+                "escape" => return self.set_context_menu(None, window, cx),
+                "down" => self.menu_hl = step_item(CONTEXT_ITEMS, self.menu_hl, 1),
+                "up" => self.menu_hl = step_item(CONTEXT_ITEMS, self.menu_hl, -1),
+                "enter" => {
+                    if let Some(Some((_, _, action))) = self.menu_hl.map(|i| CONTEXT_ITEMS[i]) {
                         return self.run_action(action, window, cx);
                     }
                 }
@@ -462,6 +493,15 @@ impl SearchView {
                 }
                 cx.notify();
             }))
+            // Right-click selects the row and opens its menu at the cursor.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.selected = ix;
+                    this.set_context_menu(Some(ev.position), window, cx);
+                }),
+            )
             .child(
                 column(cols[0])
                     .gap_1()
@@ -592,6 +632,47 @@ impl SearchView {
                         .child(div().text_color(rgb(c.dim)).child(shortcut))
                         .into_any_element()
                 }
+            });
+        }
+        panel
+    }
+
+    fn render_context_menu(&self, pos: Point<Pixels>, size: Size<Pixels>, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the panel inside the window.
+        const W: f32 = 240.;
+        let h = CONTEXT_ITEMS.len() as f32 * 25. + 10.;
+        let x = pos.x.clamp(px(0.), (size.width - px(W)).max(px(0.)));
+        let y = pos.y.clamp(px(0.), (size.height - px(h)).max(px(0.)));
+        let mut panel = div()
+            .id("context-menu")
+            .absolute()
+            .left(x)
+            .top(y)
+            .min_w(px(W))
+            .py_1()
+            .bg(rgb(c.bg))
+            .text_color(rgb(c.text))
+            .border_1()
+            .border_color(rgb(c.border))
+            .shadow_md()
+            .occlude()
+            // Keep the window-wide "click closes the menu" handler from seeing this click.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for (n, item) in CONTEXT_ITEMS.iter().enumerate() {
+            panel = panel.child(match *item {
+                None => div().h(px(1.)).my_1().bg(rgb(c.border)).into_any_element(),
+                Some((label, shortcut, action)) => div()
+                    .id(("ctx-item", n))
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .py(px(3.))
+                    .when(self.menu_hl == Some(n), |d| d.bg(rgb(c.selected)))
+                    .hover(|d| d.bg(rgb(c.selected)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_action(action, window, cx)))
+                    .child(div().flex_1().pr_6().child(label))
+                    .child(div().text_color(rgb(c.dim)).child(shortcut))
+                    .into_any_element(),
             });
         }
         panel
@@ -804,6 +885,18 @@ impl Render for SearchView {
                     if this.open_menu.is_some() {
                         this.set_menu(None, window, cx);
                     }
+                    if this.context_menu.is_some() {
+                        this.set_context_menu(None, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    // Rows stop their own right-clicks from reaching here.
+                    if this.context_menu.is_some() {
+                        this.set_context_menu(None, window, cx);
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| match this.drag {
@@ -922,12 +1015,27 @@ impl Render for SearchView {
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(status))
                     .child(div().flex_none().child(count)),
             )
+            .when_some(self.context_menu, |d, pos| {
+                d.child(self.render_context_menu(pos, window.bounds().size, c, cx))
+            })
             .when_some(self.dialog, |d, dialog| d.child(self.render_dialog(dialog, c, cx)))
             // Last, so the handles sit above the title bar, scrollbar and dialogs.
             .when(
                 matches!(window.window_decorations(), Decorations::Client { .. }) && !window.is_maximized(),
                 |d| d.children(RESIZE_EDGES.map(resize_handle)),
             )
+    }
+}
+
+/// Steps to the next/previous non-separator entry of a menu, wrapping around.
+fn step_item(items: &[Item], from: Option<usize>, delta: isize) -> Option<usize> {
+    let n = items.len() as isize;
+    let mut i = from.map_or(if delta > 0 { -1 } else { n }, |i| i as isize);
+    loop {
+        i = (i + delta).rem_euclid(n);
+        if items[i as usize].is_some() {
+            return Some(i as usize);
+        }
     }
 }
 
@@ -1231,6 +1339,7 @@ fn open_window(shared: Arc<Shared>, tx: Sender<Msg>, quit2: Rc<Cell<bool>>, cx: 
                         meta: HashMap::new(),
                         open_menu: None,
                         menu_hl: None,
+                        context_menu: None,
                         dialog: None,
                         title: String::new(),
                         dark: false,

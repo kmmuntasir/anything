@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0] - 2026-12-09
+
+- Everything-style search syntax: quoted phrases (`"foo bar"`), exclusion (`-draft`), whole-name
+  wildcards (`*.rs`, `?ook`), an `ext:` filter (`ext:mp3|ogg`) and a `parent:` filter
+  (`parent:Documents/ report` finds everything under Documents). A term with `/` still matches
+  the full path, so `/home/you/folderA/ notes` works too. In-app help: Help → Search Syntax.
+- Fixed case-insensitive path searches losing the mount point at the start of the path, so an
+  absolute path like `/home/...` can now be searched without Match Case.
+- Right-click a result for a context menu: Open, Open Containing Folder, Copy Name,
+  Copy Full Path. For folders, Open opens them in the file manager.
+
 ## [0.2.1] - 2026-12-05
 
 - Resize the window from any edge or corner. The edges now show a resize cursor, and the
