@@ -19,6 +19,23 @@ The site is `pages/index.html`: the workflow replaces `__VERSION__` and `__DATE_
 
 It only releases when the tag `v<version>` does not exist yet. Watch it with `gh run watch`. After it finishes, check that `https://kmmuntasir.github.io/anything/dists/stable/main/binary-amd64/Packages` lists the new version.
 
+## Long tasks: keep state in files
+
+The conversation context is limited, so for any multi-step task keep the working state on disk instead:
+
+- Write the plan — design, decisions with their reasons, and a checkbox todo list — to
+  `.work/<topic>-plan.md` (the folder is gitignored) before implementing, and tick items off
+  in the file as you go.
+- After an interruption, a detour, or when context feels tight, re-read that file to recover
+  state instead of reconstructing it from the conversation.
+- Keep bulky output out of the conversation: redirect run/build/test logs and debug dumps to
+  files under `.work/` and read back only the parts you need (`tail`, `rg`). Prefer targeted
+  `rg -n`/`sed -n` over dumping whole files.
+- Verify at each milestone (build/test after each coherent piece), not only at the end, so a
+  mistake is found while it is still small.
+- Delete `.work/` contents when the task ships if they hold no lasting value; the plan doc is
+  worth keeping until the work is merged.
+
 ## Rules
 
 - Every push to `main` without `[skip ci]` releases if the version is new. Put `[skip ci]` in commits that must not trigger the workflow.
