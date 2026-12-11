@@ -235,7 +235,7 @@ impl SearchView {
         self.search_task = Some(cx.spawn(async move |this, cx| {
             let (results, note) = cx
                 .background_spawn(async move {
-                    let mut results = index.search(&query, s.match_case, s.match_path);
+                    let mut results = index.search(&query, s.match_case, s.match_path, &s.excludes);
                     let note = sort_results(&index, &mut results, s.sort);
                     (results, note)
                 })
@@ -301,20 +301,25 @@ impl SearchView {
         cx.notify();
     }
 
-    /// Hides a path (and everything under it) from the index; a queued rescan applies it
-    /// as soon as no other scan is running.
-    fn add_exclusion(&mut self, path: PathBuf) {
+    /// Hides a path (and everything under it) from the index. The rows disappear at once:
+    /// the search filter applies the exclusion immediately, and the next scheduled rebuild
+    /// leaves the paths out of the index and its cache — no rescan is needed for the
+    /// exclusion to take effect.
+    fn add_exclusion(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.update_settings(|s| {
             if !s.excludes.contains(&path) {
                 s.excludes.push(path);
             }
         });
-        crate::rescan_or_queue(&self.shared, &self.tx);
+        self.search(cx);
     }
 
-    /// Shows a previously excluded path again; the rescan re-indexes it.
-    fn remove_exclusion(&mut self, path: &Path) {
+    /// Shows a previously excluded path again. If no rebuild has run since the exclusion,
+    /// the index still holds the entries and they come back at once; otherwise the queued
+    /// rescan re-indexes the folder from disk.
+    fn remove_exclusion(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.update_settings(|s| s.excludes.retain(|e| e != path));
+        self.search(cx);
         crate::rescan_or_queue(&self.shared, &self.tx);
     }
 
@@ -349,7 +354,7 @@ impl SearchView {
                     let text = self.excl_input.read(cx).text().trim().to_string();
                     if !text.is_empty() {
                         self.excl_input.update(cx, |i, cx| i.set_text("", cx));
-                        self.add_exclusion(PathBuf::from(text));
+                        self.add_exclusion(PathBuf::from(text), cx);
                         cx.notify();
                     }
                 }
@@ -489,7 +494,7 @@ impl SearchView {
                         let text = this.excl_input.read(cx).text().trim().to_string();
                         if !text.is_empty() {
                             this.excl_input.update(cx, |i, cx| i.set_text("", cx));
-                            this.add_exclusion(PathBuf::from(text));
+                            this.add_exclusion(PathBuf::from(text), cx);
                             cx.notify();
                         }
                     })),
@@ -514,7 +519,7 @@ impl SearchView {
                             // min_w_0 lets the label shrink instead of pushing past the dialog.
                             .child(div().flex_1().min_w_0().text_sm().overflow_hidden().whitespace_nowrap().text_ellipsis().child(shown))
                             .child(self.dialog_button("✕", ("excl-remove", n), c, cx, move |this, _, cx| {
-                                this.remove_exclusion(&p);
+                                this.remove_exclusion(&p, cx);
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -755,7 +760,7 @@ impl SearchView {
                 if let Some(id) = self.selected_id() {
                     // A folder excludes itself; a file excludes the folder around it.
                     let path = if self.index.is_dir(id) { self.index.path(id) } else { self.index.dir_path(id) };
-                    self.add_exclusion(path);
+                    self.add_exclusion(path, cx);
                 }
             }
             Action::SearchSyntax => self.set_dialog(Some(Dialog::Syntax), window, cx),

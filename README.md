@@ -118,8 +118,10 @@ Chosen from the menus and saved in `~/.config/anything/settings`:
     asks once for your administrator password per login session (through polkit). The
     helper is installed with the .deb package; `./install.sh` does not install it. Turn it
     off to fall back to the rebuild-only freshness below.
-  - **Excluded Folders**: folders the index skips, with everything under them. Add one here,
-    or with Exclude Folder on a row's context menu; remove one with ✕.
+  - **Excluded Folders**: folders the index skips, with everything under them. A folder
+    disappears from results as soon as you exclude it; the next rebuild leaves it out of the
+    index for good. Add one here, or with Exclude Folder on a row's context menu; remove one
+    with ✕.
   - **Network Folders**: shares the desktop mounts for Anything. Add a `smb://server/share`,
     `ftp://host/…` or `sftp://host/…` address and the desktop (gio/gvfs) mounts it — the
     password prompt is the desktop's, Anything never sees it — and the share is indexed like
@@ -136,7 +138,8 @@ File icons come from your desktop icon theme, chosen by file extension.
   btrfs, xfs and f2fs file system, and mounted network shares (CIFS/SMB, NFS, 9p, sshfs),
   is walked in parallel. Only names, parents and the file/folder flag are stored; size and
   date are read lazily for visible rows. About 2 million entries search in under 10 ms.
-  Excluded folders (Tools → Excluded Folders…) and everything under them are skipped.
+  Excluded folders (Tools → Settings… → Excluded Folders) and everything under them are hidden
+  from results at once and skipped by the next rebuild.
 - **Freshness**: the index is saved to `~/.cache/anything/index.bin` so it is
   available right after login. With Live Updates on, a small root helper (installed by the
   .deb, started through polkit with one password per login session) watches the file

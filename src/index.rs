@@ -109,16 +109,28 @@ impl Index {
     /// Parses the query (see [`crate::query`]) and keeps the entries every term accepts,
     /// in name order. A term containing '/' is matched against the full path; `parent:`
     /// against the containing folder; `ext:` against the extension; `-term` excludes.
-    pub fn search(&self, query: &str, match_case: bool, match_path: bool) -> Vec<u32> {
+    ///
+    /// Entries under an excluded path are dropped here too, so a fresh exclusion hides
+    /// its rows at once — before the next rebuild has left them out of the index. The
+    /// test is the scan's, so what is shown and what would be indexed always agree.
+    pub fn search(&self, query: &str, match_case: bool, match_path: bool, excludes: &[PathBuf]) -> Vec<u32> {
         let q = crate::query::Query::parse(query, match_case, match_path);
-        if q.is_empty() {
-            return self.order.clone();
-        }
         let part: fn(&Self, u32) -> &[u8] = if match_case { Self::name_bytes } else { Self::lower_bytes };
+        let hidden = |this: &Self, id: u32| !excludes.is_empty() && excluded(&this.path(id), excludes);
+        if q.is_empty() {
+            return if excludes.is_empty() {
+                self.order.clone()
+            } else {
+                self.order.par_iter().copied().filter(|&id| !hidden(self, id)).collect()
+            };
+        }
         self.order
             .par_iter()
             .copied()
             .filter(|&id| {
+                if hidden(self, id) {
+                    return false;
+                }
                 let n = part(self, id);
                 if q.needs_path {
                     let p = self.join(id, part);
@@ -407,22 +419,22 @@ mod tests {
         // Alpha, Beta, Report Final.TXT, notes.md, mnt (not descended).
         assert_eq!(idx.len(), 5);
 
-        let r = idx.search("report", false, false);
+        let r = idx.search("report", false, false, &[]);
         assert_eq!(r.len(), 1);
         assert_eq!(idx.path(r[0]), base.join("Alpha/Beta/Report Final.TXT"));
         assert_eq!(idx.dir_path(r[0]), base.join("Alpha/Beta"));
         assert_eq!(idx.name(r[0]), "Report Final.TXT");
         assert!(!idx.is_dir(r[0]));
 
-        assert_eq!(idx.search("FINAL rep", false, false).len(), 1);
-        assert_eq!(idx.search("final notes", false, false).len(), 0);
-        assert_eq!(idx.search("alpha/ .md", false, false).len(), 1);
-        assert_eq!(idx.search("beta/", false, false).len(), 1);
-        assert!(idx.search("hidden", false, false).is_empty());
-        assert_eq!(idx.search("Report", true, false).len(), 1);
-        assert_eq!(idx.search("report", true, false).len(), 0);
-        assert_eq!(idx.search("alpha", false, true).len(), 4); // Alpha, Beta, Report, notes.md
-        assert_eq!(idx.search("alpha", false, false).len(), 1);
+        assert_eq!(idx.search("FINAL rep", false, false, &[]).len(), 1);
+        assert_eq!(idx.search("final notes", false, false, &[]).len(), 0);
+        assert_eq!(idx.search("alpha/ .md", false, false, &[]).len(), 1);
+        assert_eq!(idx.search("beta/", false, false, &[]).len(), 1);
+        assert!(idx.search("hidden", false, false, &[]).is_empty());
+        assert_eq!(idx.search("Report", true, false, &[]).len(), 1);
+        assert_eq!(idx.search("report", true, false, &[]).len(), 0);
+        assert_eq!(idx.search("alpha", false, true, &[]).len(), 4); // Alpha, Beta, Report, notes.md
+        assert_eq!(idx.search("alpha", false, false, &[]).len(), 1);
 
         // A name in a legacy encoding (Latin-1 "café") is shown and found as "café", and
         // its path keeps the original bytes.
@@ -430,19 +442,19 @@ mod tests {
         let raw = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
         std::fs::write(base.join("Alpha").join(raw), "x").unwrap();
         let idx = scan_roots(&[base.clone()], &skip, &[]);
-        let c = idx.search("CAFÉ", false, false);
+        let c = idx.search("CAFÉ", false, false, &[]);
         assert_eq!(c.len(), 1);
         assert_eq!(idx.name(c[0]), "café.txt");
         assert_eq!(idx.path(c[0]), base.join("Alpha").join(raw));
 
         // Results are sorted by name.
-        let all: Vec<String> = idx.search("", false, false).iter().map(|&i| idx.name(i)).collect();
+        let all: Vec<String> = idx.search("", false, false, &[]).iter().map(|&i| idx.name(i)).collect();
         assert_eq!(all, ["Alpha", "Beta", "café.txt", "mnt", "notes.md", "Report Final.TXT"]);
 
         let file = base.join("index.bin");
         idx.save(&file).unwrap();
         let loaded = Index::load(&file).unwrap();
-        assert_eq!(loaded.search("report", false, false).iter().map(|&i| loaded.path(i)).collect::<Vec<_>>(), [base.join("Alpha/Beta/Report Final.TXT")]);
+        assert_eq!(loaded.search("report", false, false, &[]).iter().map(|&i| loaded.path(i)).collect::<Vec<_>>(), [base.join("Alpha/Beta/Report Final.TXT")]);
         assert_eq!(loaded.len(), idx.len());
         let data = std::fs::read(&file).unwrap();
         std::fs::write(&file, &data[..data.len() - 3]).unwrap();
@@ -466,18 +478,73 @@ mod tests {
         let idx = scan_roots(&[base.clone()], &HashSet::new(), &[base.join("drop")]);
         // keep, deep, a.txt (the root itself is not counted).
         assert_eq!(idx.len(), 3);
-        assert!(idx.search("b.txt", false, false).is_empty());
-        assert!(idx.search("c.txt", false, false).is_empty());
-        assert_eq!(idx.search("a.txt", false, false).len(), 1);
+        assert!(idx.search("b.txt", false, false, &[]).is_empty());
+        assert!(idx.search("c.txt", false, false, &[]).is_empty());
+        assert_eq!(idx.search("a.txt", false, false, &[]).len(), 1);
 
         // A single file can be excluded too.
         let idx = scan_roots(&[base.clone()], &HashSet::new(), &[base.join("keep/a.txt")]);
         assert_eq!(idx.len(), 6);
-        assert!(idx.search("a.txt", false, false).is_empty());
+        assert!(idx.search("a.txt", false, false, &[]).is_empty());
 
         // Excluding a root skips it entirely.
         let idx = scan_roots(&[base.clone()], &HashSet::new(), &[base.clone()]);
         assert_eq!(idx.len(), 0);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn search_filters_excludes() {
+        let base = std::env::temp_dir().join(format!("evl-sfex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("keep/deep")).unwrap();
+        std::fs::create_dir_all(base.join("drop/sub")).unwrap();
+        std::fs::create_dir_all(base.join("dropx")).unwrap();
+        std::fs::write(base.join("keep/a.txt"), "x").unwrap();
+        std::fs::write(base.join("drop/b.txt"), "x").unwrap();
+        std::fs::write(base.join("drop/sub/c.txt"), "x").unwrap();
+        std::fs::write(base.join("dropx/d.txt"), "x").unwrap();
+
+        // Everything is indexed; the exclusion applies to the search results only, the way
+        // it does right after the user excludes a folder — before the next rebuild.
+        let idx = scan_roots(&[base.clone()], &HashSet::new(), &[]);
+        let excl = [base.join("drop")];
+        let found = |q: &str| -> Vec<String> {
+            let mut v: Vec<String> = idx.search(q, false, false, &excl).iter().map(|&i| idx.name(i)).collect();
+            v.sort();
+            v
+        };
+
+        // The folder itself and its whole subtree disappear; "dropx" (a different folder
+        // whose name merely contains the needle) stays.
+        assert_eq!(found("drop"), ["dropx"]);
+        assert!(found("b.txt").is_empty());
+        assert!(found("c.txt").is_empty());
+        // Neighbours are unaffected.
+        assert_eq!(found("txt"), ["a.txt", "d.txt"]);
+        // A single file can be excluded like a folder.
+        assert!(idx.search("a.txt", false, false, &[base.join("keep/a.txt")]).is_empty());
+        // Path terms are filtered too.
+        assert!(idx.search(&format!("{}/drop/b.txt", base.display()), false, true, &excl).is_empty());
+
+        // The empty query is filtered the same way …
+        let names = |ids: &[u32]| -> Vec<String> {
+            let mut v: Vec<String> = ids.iter().map(|&i| idx.name(i)).collect();
+            v.sort();
+            v
+        };
+        let via_filter = names(&idx.search("", false, false, &excl));
+        assert_eq!(via_filter, ["a.txt", "d.txt", "deep", "dropx", "keep"]);
+        // … and hides exactly what a scan with the exclusion would leave out.
+        let scanned = scan_roots(&[base.clone()], &HashSet::new(), &excl);
+        let via_scan: Vec<String> = scanned.search("", false, false, &[]).iter().map(|&i| scanned.name(i)).collect();
+        let mut via_scan = via_scan;
+        via_scan.sort();
+        assert_eq!(via_filter, via_scan);
+
+        // Excluding the root hides everything.
+        assert!(idx.search("", false, false, &[base.clone()]).is_empty());
 
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -497,7 +564,7 @@ mod tests {
         assert_eq!(idx.len(), 7);
 
         let names = |q: &str| -> Vec<String> {
-            idx.search(q, false, false).iter().map(|&i| idx.name(i)).collect()
+            idx.search(q, false, false, &[]).iter().map(|&i| idx.name(i)).collect()
         };
 
         // A path term narrows to a folder and its subfolders (the Everything example).
@@ -521,7 +588,7 @@ mod tests {
         assert_eq!(names("?otes.md"), ["notes.md"]); // wildcards match the whole name
 
         // Match Path still sends plain terms against the full path.
-        assert_eq!(idx.search("gamma data", false, true).len(), 1); // only data.csv is under Gamma
+        assert_eq!(idx.search("gamma data", false, true, &[]).len(), 1); // only data.csv is under Gamma
 
         std::fs::remove_dir_all(&base).unwrap();
     }
