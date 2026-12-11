@@ -35,7 +35,7 @@ Version: $VERSION
 Architecture: $ARCH
 Maintainer: Muntasir Billah Munna <kmmuntasir@gmail.com>
 Installed-Size: $SIZE
-Depends: libc6, libgcc-s1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0, libglib2.0-bin, xdg-utils, policykit-1
+Depends: libc6, libgcc-s1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0, libglib2.0-bin, xdg-utils, polkitd | policykit-1
 Recommends: mesa-vulkan-drivers | vulkan-icd, xdg-desktop-portal, gnome-shell-extension-appindicator
 Section: utils
 Priority: optional

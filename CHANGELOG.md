@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1] - 2026-12-12
+
+- The .deb now depends on `polkitd | policykit-1`. The polkit package was
+  renamed from `policykit-1` to `polkitd`, and on newer Ubuntu and Debian
+  releases `policykit-1` no longer exists, so installing failed with
+  "Unsatisfied dependencies" even though polkit was already installed.
+
 ## [0.4.0] - 2026-12-12
 
 - Live index updates: a small root helper (installed by the .deb, started through polkit
