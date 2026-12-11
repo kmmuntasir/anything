@@ -1,7 +1,8 @@
 name: Release
 
 # A push to main whose Cargo.toml version has no tag yet builds the .deb, publishes a GitHub
-# release, and (when the GPG secrets are set) rebuilds the signed APT repository on GitHub Pages.
+# release, (when the GPG secrets are set) rebuilds the signed APT repository on GitHub Pages, and
+# (when AUR_SSH_PRIVATE_KEY is set) updates the anything-bin package on the AUR.
 
 on:
   push:
@@ -16,6 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       HAS_GPG: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+      HAS_AUR: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -108,3 +110,21 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./apt-repo
           publish_branch: gh-pages
+
+      # Runs on a manual dispatch too, so a version already released can be pushed to the AUR.
+      - name: Set AUR package version
+        if: env.HAS_AUR == 'true' && (steps.version.outputs.new == 'true' || github.event_name == 'workflow_dispatch')
+        run: sed -i "s/^pkgver=.*/pkgver=${{ steps.version.outputs.version }}/" packaging/aur/PKGBUILD
+
+      - name: Publish to the AUR
+        if: env.HAS_AUR == 'true' && (steps.version.outputs.new == 'true' || github.event_name == 'workflow_dispatch')
+        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        with:
+          pkgname: anything-bin
+          pkgbuild: packaging/aur/PKGBUILD
+          updpkgsums: true
+          test: true
+          commit_username: Muntasir Billah Munna
+          commit_email: kmmuntasir@gmail.com
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: Update to ${{ steps.version.outputs.version }}

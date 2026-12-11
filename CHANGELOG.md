@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.2] - 2026-12-12
+
+- Arch Linux: the `anything-bin` package on the AUR (`yay -S anything-bin`). It
+  repackages the release `.deb`, and each release updates it.
+
 ## [0.4.1] - 2026-12-12
 
 - The .deb now depends on `polkitd | policykit-1`. The polkit package was

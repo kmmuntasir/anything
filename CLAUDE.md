@@ -14,6 +14,7 @@ The push runs `.github/workflows/release.yml`:
 - It builds `dist/anything_<version>_amd64.deb` with `scripts/build-deb.sh`.
 - It publishes the GitHub release `v<version>`.
 - It rebuilds the signed APT repository on the `gh-pages` branch, served at https://kmmuntasir.github.io/anything/.
+- It updates the AUR package `anything-bin` from `packaging/aur/PKGBUILD` (setting `pkgver` and `sha256sums`), when the repo secret `AUR_SSH_PRIVATE_KEY` is set. Run the workflow by hand (`gh workflow run release.yml`) to push an already released version to the AUR.
 
 The site is `pages/index.html`: the workflow replaces `__VERSION__` and `__DATE__` and copies `assets/logo.svg`, `assets/social-preview.png` and `assets/screenshots/`. It is only redeployed by a release, so site changes go live with the next version.
 

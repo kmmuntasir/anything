@@ -1,0 +1,26 @@
+# Maintainer: Muntasir Billah Munna <kmmuntasir at gmail dot com>
+# Repackages the .deb from the GitHub release. The release workflow sets pkgver and
+# sha256sums and pushes this file to https://aur.archlinux.org/packages/anything-bin.
+pkgname=anything-bin
+pkgver=0.4.2
+pkgrel=1
+pkgdesc='Find files and folders by name instantly'
+arch=('x86_64')
+url='https://github.com/kmmuntasir/anything'
+license=('GPL-3.0-or-later')
+depends=('glibc' 'gcc-libs' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader'
+         'wayland' 'glib2' 'xdg-utils' 'polkit' 'hicolor-icon-theme')
+optdepends=('vulkan-driver: GPU rendering'
+            'xdg-desktop-portal: open containing folder and mount network shares'
+            'gnome-shell-extension-appindicator: tray icon on GNOME')
+provides=('anything')
+conflicts=('anything')
+options=('!debug' '!strip')
+source=("https://github.com/kmmuntasir/anything/releases/download/v$pkgver/anything_${pkgver}_amd64.deb")
+sha256sums=('SKIP')
+
+package() {
+  bsdtar -xf data.tar.* -C "$pkgdir"
+  install -Dm644 "$pkgdir/usr/share/doc/anything/copyright" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  rm "$pkgdir/usr/share/doc/anything/copyright"
+}

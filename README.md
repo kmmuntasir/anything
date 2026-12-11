@@ -48,6 +48,15 @@ sudo rm /etc/apt/sources.list.d/anything.list /usr/share/keyrings/anything-archi
 
 The `.deb` is also attached to each [GitHub release](https://github.com/kmmuntasir/anything/releases).
 
+### From the AUR (Arch Linux, Manjaro, EndeavourOS; x86_64)
+
+The [`anything-bin`](https://aur.archlinux.org/packages/anything-bin) package repackages the
+release `.deb`. Install it with an AUR helper:
+
+```sh
+yay -S anything-bin
+```
+
 ### From source (current user only)
 
 ```sh
