@@ -14,6 +14,10 @@ chmod 755 "$ROOT"
 trap 'rm -rf "$ROOT"' EXIT
 
 install -Dm755 target/release/anything "$ROOT/usr/bin/anything"
+# The root helper for live updates; the polkit policy ties its action to this exact binary.
+install -Dm755 target/release/anything-watch "$ROOT/usr/lib/anything/anything-watch"
+install -Dm644 data/io.github.kmmuntasir.Anything.watch.policy \
+  "$ROOT/usr/share/polkit-1/actions/io.github.kmmuntasir.Anything.watch.policy"
 install -Dm644 assets/logo.svg "$ROOT/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
 scripts/desktop-entry.sh /usr/bin/anything "" \
   | install -Dm644 /dev/stdin "$ROOT/usr/share/applications/$APP_ID.desktop"
@@ -31,15 +35,17 @@ Version: $VERSION
 Architecture: $ARCH
 Maintainer: Muntasir Billah Munna <kmmuntasir@gmail.com>
 Installed-Size: $SIZE
-Depends: libc6, libgcc-s1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0, libglib2.0-bin, xdg-utils
+Depends: libc6, libgcc-s1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0, libglib2.0-bin, xdg-utils, policykit-1
 Recommends: mesa-vulkan-drivers | vulkan-icd, xdg-desktop-portal, gnome-shell-extension-appindicator
 Section: utils
 Priority: optional
 Homepage: https://github.com/kmmuntasir/anything
 Description: Find files and folders by name instantly
  Anything indexes the names of all files and folders on local ext4, NTFS,
- FAT, exFAT, Btrfs, XFS and F2FS drives and finds them as you type. It lives
- in the system tray and opens with a global keyboard shortcut.
+ FAT, exFAT, Btrfs, XFS and F2FS drives and on mounted network shares, and
+ finds them as you type. It lives in the system tray and opens with a global
+ keyboard shortcut. With live updates (optional, one administrator password
+ per login) the index follows file changes as they happen.
 EOF
 cat > "$ROOT/DEBIAN/postinst" <<'EOF'
 #!/bin/sh

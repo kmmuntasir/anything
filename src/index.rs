@@ -12,10 +12,12 @@ const NO_PARENT: u32 = u32::MAX;
 const MAGIC: &[u8] = b"EVLIDX02";
 const ENTRY_BYTES: usize = 17;
 
-/// File systems that get indexed. `fuseblk` is how ntfs-3g mounts NTFS.
+/// File systems that get indexed. `fuseblk` is how ntfs-3g mounts NTFS; the network types
+/// are indexed once the share is mounted (fstab, a file manager's "Connect to Server",
+/// sshfs) — Anything does not speak SMB/FTP itself.
 const FS_TYPES: &[&str] = &[
     "ext2", "ext3", "ext4", "ntfs", "ntfs3", "fuseblk", "vfat", "msdos", "exfat", "btrfs", "xfs",
-    "f2fs",
+    "f2fs", "cifs", "nfs", "nfs4", "9p", "fuse.sshfs",
 ];
 
 #[derive(Clone, Copy)]
@@ -244,7 +246,7 @@ fn unescape(s: &str) -> PathBuf {
 
 /// Returns (mount points to index, every mount point). Walks never cross into another mount;
 /// each indexed mount is walked from its own root instead.
-fn mounts() -> (Vec<PathBuf>, HashSet<PathBuf>) {
+pub fn mounts() -> (Vec<PathBuf>, HashSet<PathBuf>) {
     let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mut roots = Vec::new();
     let mut all = HashSet::new();
@@ -286,10 +288,16 @@ fn lowercase(name: &[u8]) -> Vec<u8> {
     display_name(name).to_lowercase().into_bytes()
 }
 
+/// True when `path` is an excluded path or lies under one.
+fn excluded(path: &Path, excludes: &[PathBuf]) -> bool {
+    excludes.iter().any(|e| path.starts_with(e))
+}
+
 fn walk<'s>(
     s: &rayon::Scope<'s>,
     idx: &'s Mutex<Index>,
     skip: &'s HashSet<PathBuf>,
+    excludes: &'s [PathBuf],
     dir: PathBuf,
     id: u32,
 ) {
@@ -300,43 +308,84 @@ fn walk<'s>(
         .map(|e| {
             let name = e.file_name();
             let lower = lowercase(name.as_bytes());
-            (name, lower, e.file_type().is_ok_and(|t| t.is_dir()))
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            // An excluded entry is not indexed, and its subtree is not walked. The join is
+            // only needed when there is something to exclude.
+            let keep = excludes.is_empty() || !excluded(&dir.join(&name), excludes);
+            (name, lower, is_dir, keep)
         })
         .collect();
-    let ids: Vec<u32> = {
+    let ids: Vec<Option<u32>> = {
         let mut idx = idx.lock().unwrap();
-        items.iter().map(|(n, l, d)| idx.push(id, n.as_bytes(), l, *d)).collect()
+        items
+            .iter()
+            .map(|(n, l, d, keep)| keep.then(|| idx.push(id, n.as_bytes(), l, *d)))
+            .collect()
     };
-    for ((name, _, is_dir), child) in items.into_iter().zip(ids) {
+    for ((name, _, is_dir, _), child) in items.into_iter().zip(ids) {
+        let Some(child) = child else { continue }; // excluded
         if is_dir {
             let path = dir.join(name);
             if !skip.contains(&path) {
-                s.spawn(move |s| walk(s, idx, skip, path, child));
+                s.spawn(move |s| walk(s, idx, skip, excludes, path, child));
             }
         }
     }
 }
 
-pub fn scan_roots(roots: &[PathBuf], skip: &HashSet<PathBuf>) -> Index {
+pub fn scan_roots(roots: &[PathBuf], skip: &HashSet<PathBuf>, excludes: &[PathBuf]) -> Index {
     let idx = Mutex::new(Index::default());
     rayon::scope(|s| {
         for root in roots {
+            if excluded(root, excludes) {
+                continue;
+            }
             // The root's lowercased name keeps the mount path, so case-insensitive path
             // terms can match from the start of the path.
             let name = root.as_os_str().as_bytes();
             let lower = lowercase(name);
             let id = idx.lock().unwrap().push(NO_PARENT, name, &lower, true);
             let (idx, path) = (&idx, root.clone());
-            s.spawn(move |s| walk(s, idx, skip, path, id));
+            s.spawn(move |s| walk(s, idx, skip, excludes, path, id));
         }
     });
     idx.into_inner().unwrap().finish()
 }
 
-/// Full scan of every mounted ext*/NTFS/FAT/exFAT (and a few more) file system.
-pub fn scan() -> Index {
-    let (roots, all) = mounts();
-    scan_roots(&roots, &all)
+/// Full scan of every mounted ext*/NTFS/FAT/exFAT (and a few more) file system, the
+/// extra network-folder paths the user added (Settings → network), minus the excluded
+/// paths. A net path already covered by a mount root is not scanned twice.
+pub fn scan(excludes: &[PathBuf], net: &[PathBuf]) -> Index {
+    let (mut roots, all) = mounts();
+    for p in net {
+        if !p.is_dir() || roots.iter().any(|r| p.starts_with(r) || r.starts_with(p)) {
+            continue;
+        }
+        roots.push(p.clone());
+    }
+    scan_roots(&roots, &all, excludes)
+}
+
+/// File systems that are network shares when mounted by the OS (kernel cifs/nfs/…).
+const NETWORK_TYPES: &[&str] = &["cifs", "nfs", "nfs4", "9p", "fuse.sshfs"];
+
+/// The mounted network shares, as (source, mount point) — e.g. ("//server/share",
+/// "/mnt/share"). Shown in Settings → Network Folders; all of them are indexed,
+/// because their file systems are in FS_TYPES.
+pub fn network_mounts() -> Vec<(String, PathBuf)> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mut out = Vec::new();
+    for line in info.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        let Some(sep) = f.iter().position(|&x| x == "-") else { continue };
+        if f.len() < sep + 3 {
+            continue;
+        }
+        if NETWORK_TYPES.contains(&f[sep + 1]) {
+            out.push((f[sep + 2].to_string(), unescape(f[4])));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -354,7 +403,7 @@ mod tests {
         std::fs::write(base.join("mnt/hidden.txt"), "x").unwrap();
 
         let skip: HashSet<PathBuf> = [base.join("mnt")].into();
-        let idx = scan_roots(&[base.clone()], &skip);
+        let idx = scan_roots(&[base.clone()], &skip, &[]);
         // Alpha, Beta, Report Final.TXT, notes.md, mnt (not descended).
         assert_eq!(idx.len(), 5);
 
@@ -380,7 +429,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let raw = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
         std::fs::write(base.join("Alpha").join(raw), "x").unwrap();
-        let idx = scan_roots(&[base.clone()], &skip);
+        let idx = scan_roots(&[base.clone()], &skip, &[]);
         let c = idx.search("CAFÉ", false, false);
         assert_eq!(c.len(), 1);
         assert_eq!(idx.name(c[0]), "café.txt");
@@ -404,6 +453,36 @@ mod tests {
     }
 
     #[test]
+    fn excludes_hide_paths() {
+        let base = std::env::temp_dir().join(format!("evl-excl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("keep/deep")).unwrap();
+        std::fs::create_dir_all(base.join("drop/sub")).unwrap();
+        std::fs::write(base.join("keep/a.txt"), "x").unwrap();
+        std::fs::write(base.join("drop/b.txt"), "x").unwrap();
+        std::fs::write(base.join("drop/sub/c.txt"), "x").unwrap();
+
+        // An excluded folder takes its whole subtree with it.
+        let idx = scan_roots(&[base.clone()], &HashSet::new(), &[base.join("drop")]);
+        // keep, deep, a.txt (the root itself is not counted).
+        assert_eq!(idx.len(), 3);
+        assert!(idx.search("b.txt", false, false).is_empty());
+        assert!(idx.search("c.txt", false, false).is_empty());
+        assert_eq!(idx.search("a.txt", false, false).len(), 1);
+
+        // A single file can be excluded too.
+        let idx = scan_roots(&[base.clone()], &HashSet::new(), &[base.join("keep/a.txt")]);
+        assert_eq!(idx.len(), 6);
+        assert!(idx.search("a.txt", false, false).is_empty());
+
+        // Excluding a root skips it entirely.
+        let idx = scan_roots(&[base.clone()], &HashSet::new(), &[base.clone()]);
+        assert_eq!(idx.len(), 0);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn query_syntax() {
         let base = std::env::temp_dir().join(format!("evl-query-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -413,7 +492,7 @@ mod tests {
         std::fs::write(base.join("Alpha/notes.md"), "x").unwrap();
         std::fs::write(base.join("Alpha/readme.txt"), "x").unwrap();
         std::fs::write(base.join("Gamma/data.csv"), "x").unwrap();
-        let idx = scan_roots(&[base.clone()], &HashSet::new());
+        let idx = scan_roots(&[base.clone()], &HashSet::new(), &[]);
         // Alpha, Beta, Report Final.TXT, notes.md, readme.txt, Gamma, data.csv.
         assert_eq!(idx.len(), 7);
 

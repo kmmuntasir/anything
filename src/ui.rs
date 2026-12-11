@@ -6,7 +6,7 @@ use crate::hotkey::Hotkey;
 use crate::index::Index;
 use crate::text_input::{self, InputColors, TextInput};
 use crate::settings::{Settings, SortKey, Theme};
-use crate::{APP_NAME, Msg, Shared};
+use crate::{watch, APP_NAME, Msg, Shared};
 use async_channel::{Receiver, Sender};
 use gpui::{
     App, Application, Bounds, ClickEvent, ClipboardItem, Context, Decorations, Entity, FocusHandle,
@@ -17,7 +17,7 @@ use gpui::{
 };
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -78,6 +78,8 @@ enum Action {
     MatchPath,
     GlobalShortcut,
     StartWithSystem,
+    Settings,
+    ExcludeFolder,
     SearchSyntax,
     About,
 }
@@ -114,6 +116,8 @@ const MENUS: &[(&str, &[Item])] = &[
     ("Tools", &[
         Some(("Global Shortcut…", "", Action::GlobalShortcut)),
         Some(("Start with System", "", Action::StartWithSystem)),
+        None,
+        Some(("Settings…", "", Action::Settings)),
     ]),
     ("Help", &[
         Some(("Search Syntax", "", Action::SearchSyntax)),
@@ -132,7 +136,7 @@ const SYNTAX: &str = "Type part of a file or folder name; results update as you 
     Search > Match Case (Ctrl+I) makes matching case-sensitive.\n\
     Search > Match Path (Ctrl+U) matches every term against the full path.";
 
-/// The right-click menu of a result row.
+/// The right-click menu of a result row, plus the dynamic "Exclude Folder" item.
 const CONTEXT_ITEMS: &[Item] = &[
     Some(("Open", "Enter", Action::Open)),
     Some(("Open Containing Folder", "Ctrl+Enter", Action::OpenPath)),
@@ -141,12 +145,18 @@ const CONTEXT_ITEMS: &[Item] = &[
     Some(("Copy Full Path", "Ctrl+Shift+C", Action::CopyPath)),
 ];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Dialog {
     Syntax,
     About,
     /// Waiting for the new global shortcut to be pressed.
     Shortcut,
+    /// First-run question about the root live-update helper.
+    LiveUpdates,
+    /// Starting the live-update helper failed; explains why.
+    LiveUpdatesError(String),
+    /// Live Updates, Excluded Folders and Network Folders in one dialog.
+    Settings,
 }
 
 struct SearchView {
@@ -156,6 +166,16 @@ struct SearchView {
     /// Mirror of the input's text, used for searching and the window title.
     query: String,
     input: Entity<TextInput>,
+    /// Path input of the Settings dialog's Excluded Folders tab.
+    excl_input: Entity<TextInput>,
+    /// URL input of the Settings dialog's Network Folders tab.
+    net_input: Entity<TextInput>,
+    /// Selected tab of the Settings dialog: 0 live updates, 1 exclusions, 2 network.
+    settings_tab: usize,
+    /// Status or error line of the Network Folders tab.
+    net_msg: Option<String>,
+    /// True while gio is mounting a share; Add ignores clicks until it finishes.
+    net_busy: bool,
     /// Result of the last shortcut change, shown in the Global Shortcut dialog.
     shortcut_msg: Option<String>,
     index: Arc<Index>,
@@ -245,6 +265,16 @@ impl SearchView {
         self.results.get(self.selected).copied()
     }
 
+    /// The right-click menu of a result row: the static items, plus "Exclude Folder"
+    /// when a row is selected.
+    fn context_items(&self) -> Vec<Item> {
+        let mut items = CONTEXT_ITEMS.to_vec();
+        if self.selected_id().is_some() {
+            items.push(Some(("Exclude Folder", "", Action::ExcludeFolder)));
+        }
+        items
+    }
+
     /// Opens or closes a menu. While a menu or dialog is open the window itself holds the
     /// keyboard focus, so arrow keys drive the menu instead of the text input.
     fn set_menu(&mut self, menu: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -269,6 +299,373 @@ impl SearchView {
         self.shortcut_msg = None;
         self.refocus(window, cx);
         cx.notify();
+    }
+
+    /// Hides a path (and everything under it) from the index; a queued rescan applies it
+    /// as soon as no other scan is running.
+    fn add_exclusion(&mut self, path: PathBuf) {
+        self.update_settings(|s| {
+            if !s.excludes.contains(&path) {
+                s.excludes.push(path);
+            }
+        });
+        crate::rescan_or_queue(&self.shared, &self.tx);
+    }
+
+    /// Shows a previously excluded path again; the rescan re-indexes it.
+    fn remove_exclusion(&mut self, path: &Path) {
+        self.update_settings(|s| s.excludes.retain(|e| e != path));
+        crate::rescan_or_queue(&self.shared, &self.tx);
+    }
+
+    /// Turns live updates on or off. Turning on starts the root helper, which may prompt
+    /// for a password; a failure turns the setting back off and explains why.
+    fn set_live_updates(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_settings(|s| s.live_updates = on);
+        let result = if on {
+            watch::start(&self.shared, &self.tx)
+        } else {
+            watch::stop(&self.shared);
+            Ok(())
+        };
+        if let Err(e) = result {
+            self.update_settings(|s| s.live_updates = false);
+            self.set_dialog(Some(Dialog::LiveUpdatesError(e)), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Keys while the Settings dialog is open. The Excluded Folders and Network Folders
+    /// tabs host text inputs, so their keys must reach the input; other keys are swallowed.
+    fn settings_key(&mut self, key: &str, plain_enter: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if key == "escape" {
+            cx.stop_propagation();
+            return self.set_dialog(None, window, cx);
+        }
+        if plain_enter {
+            cx.stop_propagation();
+            match self.settings_tab {
+                1 => {
+                    let text = self.excl_input.read(cx).text().trim().to_string();
+                    if !text.is_empty() {
+                        self.excl_input.update(cx, |i, cx| i.set_text("", cx));
+                        self.add_exclusion(PathBuf::from(text));
+                        cx.notify();
+                    }
+                }
+                2 => {
+                    let url = self.net_input.read(cx).text().trim().to_string();
+                    if !url.is_empty() {
+                        self.net_input.update(cx, |i, cx| i.set_text("", cx));
+                        self.add_network(url, cx);
+                    }
+                }
+                _ => self.set_dialog(None, window, cx),
+            }
+            return;
+        }
+        // Let typing reach the tab's text input; the other tabs keep the window quiet.
+        if self.settings_tab != 1 && self.settings_tab != 2 {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The Settings dialog: Live Updates, Excluded Folders and Network Folders tabs.
+    fn render_settings(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+        const TABS: [&str; 3] = ["Live Updates", "Excluded Folders", "Network Folders"];
+        div()
+            .id("dialog-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(px(640.))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .bg(rgb(c.bg))
+                    .border_1()
+                    .border_color(rgb(c.border))
+                    .shadow_lg()
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child("Settings"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .children(TABS.iter().enumerate().map(|(n, label)| {
+                                let active = self.settings_tab == n;
+                                div()
+                                    .id(("settings-tab", n))
+                                    .px_3()
+                                    .py_1()
+                                    .text_sm()
+                                    .bg(if active { rgb(c.selected) } else { rgb(c.bg) })
+                                    .hover(|d| d.bg(rgb(c.hover)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.settings_tab = n;
+                                        this.focus_tab_input(n, window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(label.to_string())
+                            })),
+                    )
+                    .child(match self.settings_tab {
+                        0 => self.settings_live_tab(c, cx).into_any_element(),
+                        1 => self.settings_excludes_tab(c, cx).into_any_element(),
+                        _ => self.settings_network_tab(c, cx).into_any_element(),
+                    })
+                    .child(div().flex().justify_end().child(
+                        self.dialog_button("Close", "dialog-ok", c, cx, |this, window, cx| {
+                            this.set_dialog(None, window, cx);
+                        }),
+                    )),
+            )
+    }
+
+    fn focus_tab_input(&self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
+            1 => window.focus(&self.excl_input.read(cx).focus_handle),
+            2 => window.focus(&self.net_input.read(cx).focus_handle),
+            _ => window.focus(&self.focus),
+        }
+    }
+
+    fn settings_live_tab(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+        let live = self.settings().live_updates;
+        let running = self.shared.watcher.lock().unwrap().is_some();
+        let status = if live && running {
+            "On: the index follows file changes as they happen."
+        } else if live {
+            "On, but the helper is not running — starting it may have failed."
+        } else if !watch::helper_available() {
+            "Off. The helper is not installed: install the .deb package to enable live updates."
+        } else {
+            "Off: the index is rebuilt every 10 minutes, when the window opens, and on F5."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_sm().child(status))
+            .child(
+                div()
+                    .text_sm()
+                    .child("Live updates use a small root helper (fanotify) started through polkit; the desktop asks for the password once per login session."),
+            )
+            .child(div().flex().justify_end().gap_2().child(if live {
+                self.dialog_button("Turn off", ("live-off", 0usize), c, cx, |this, window, cx| {
+                    this.set_live_updates(false, window, cx);
+                })
+                .into_any_element()
+            } else {
+                self.dialog_button("Turn on", ("live-on", 0usize), c, cx, |this, window, cx| {
+                    this.set_live_updates(true, window, cx);
+                })
+                .into_any_element()
+            }))
+    }
+
+    fn settings_excludes_tab(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+        let excludes = self.settings().excludes;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_sm().child("These folders, and everything under them, are hidden from search."))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(self.excl_input.clone()))
+                    .child(self.dialog_button("Add", ("excl-add", 0usize), c, cx, |this, _, cx| {
+                        let text = this.excl_input.read(cx).text().trim().to_string();
+                        if !text.is_empty() {
+                            this.excl_input.update(cx, |i, cx| i.set_text("", cx));
+                            this.add_exclusion(PathBuf::from(text));
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(if excludes.is_empty() {
+                div()
+                    .text_sm()
+                    .child("Nothing excluded yet. Add a path above, or right-click a result and choose Exclude Folder.")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(excludes.into_iter().enumerate().map(|(n, p)| {
+                        let shown = p.display().to_string();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            // Long paths are truncated with an ellipsis, like the results list:
+                            // min_w_0 lets the label shrink instead of pushing past the dialog.
+                            .child(div().flex_1().min_w_0().text_sm().overflow_hidden().whitespace_nowrap().text_ellipsis().child(shown))
+                            .child(self.dialog_button("✕", ("excl-remove", n), c, cx, move |this, _, cx| {
+                                this.remove_exclusion(&p);
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }))
+                    .into_any_element()
+            })
+    }
+
+    fn settings_network_tab(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+        let network = self.settings().network;
+        let detected = crate::index::network_mounts();
+        let msg = self.net_msg.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_sm().child(
+                "Shares the desktop mounts for Anything (SMB, FTP and SFTP through gio). Mounted shares are indexed like local drives.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(self.net_input.clone()))
+                    .child(self.dialog_button("Add", ("net-add", 0usize), c, cx, |this, _, cx| {
+                        let url = this.net_input.read(cx).text().trim().to_string();
+                        if !url.is_empty() {
+                            this.net_input.update(cx, |i, cx| i.set_text("", cx));
+                            this.add_network(url, cx);
+                        }
+                    })),
+            )
+            .child(div().text_sm().min_h(px(8.)).child(msg.unwrap_or_default()))
+            .child(if network.is_empty() && detected.is_empty() {
+                div()
+                    .text_sm()
+                    .child("No network folders yet. Add a smb://server/share or ftp://host/… address above.")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(network.into_iter().enumerate().map(|(n, (url, mount))| {
+                        let state = if Path::new(&mount).is_dir() { "mounted" } else { "not mounted" };
+                        let label = format!("{url}  ({state})");
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().text_sm().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                            .child(self.dialog_button("Remove", ("net-remove", n), c, cx, move |this, _, cx| {
+                                this.remove_network(&url);
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }))
+                    .children(detected.into_iter().map(|(source, mount)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(format!("{source}  →  {}", mount.display())),
+                            )
+                            .child(div().flex_none().text_sm().child("indexed"))
+                            .into_any_element()
+                    }))
+                    .into_any_element()
+            })
+    }
+
+    /// Adds a network folder: the desktop (gio) mounts the share, the new mount point is
+    /// discovered and saved, and a queued rescan indexes it. Mounting runs on a thread —
+    /// the desktop may be showing a credential prompt.
+    fn add_network(&mut self, url: String, cx: &mut Context<Self>) {
+        if self.net_busy {
+            return;
+        }
+        let url = url.trim().trim_end_matches('/').to_string();
+        if !url.starts_with("smb://") && !url.starts_with("ftp://") && !url.starts_with("sftp://") {
+            self.net_msg = Some("Enter a smb://server/share, ftp://host/… or sftp://host/… address.".into());
+            cx.notify();
+            return;
+        }
+        if self.settings().network.iter().any(|(u, _)| *u == url) {
+            self.net_msg = Some("That network folder is already added.".into());
+            cx.notify();
+            return;
+        }
+        self.net_busy = true;
+        self.net_msg = Some("Mounting… the desktop may ask for the share's password.".into());
+        cx.notify();
+        let (shared, tx) = (Arc::clone(&self.shared), self.tx.clone());
+        std::thread::spawn(move || {
+            match mount_network(&url) {
+                Ok(mount) => {
+                    {
+                        let mut s = shared.settings.lock().unwrap();
+                        if !s.network.iter().any(|(u, _)| *u == url) {
+                            s.network.push((url.clone(), mount));
+                        }
+                        s.save();
+                    }
+                    crate::rescan_or_queue(&shared, &tx);
+                    tx.send_blocking(Msg::NetDone(None)).ok();
+                }
+                Err(e) => {
+                    tx.send_blocking(Msg::NetDone(Some(e))).ok();
+                }
+            }
+        });
+    }
+
+    /// Forgets a network folder and unmounts it; a queued rescan drops it from the index.
+    fn remove_network(&mut self, url: &str) {
+        self.update_settings(|s| s.network.retain(|(u, _)| u != url));
+        let (shared, tx) = (Arc::clone(&self.shared), self.tx.clone());
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("gio").arg("mount").arg("-u").arg(&url).status();
+            crate::rescan_or_queue(&shared, &tx);
+        });
+    }
+
+    /// A dialog button, styled like the single OK button dialogs used to have.
+    fn dialog_button(
+        &self,
+        label: &'static str,
+        id: impl Into<gpui::ElementId>,
+        c: Colors,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut SearchView, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .px_4()
+            .py_1()
+            .border_1()
+            .border_color(rgb(c.input_border))
+            .hover(|d| d.bg(rgb(c.hover)))
+            .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
+            .child(label)
     }
 
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -340,7 +737,9 @@ impl SearchView {
             Action::HideWindow => self.hide(window),
             Action::Exit => self.quit(cx),
             Action::SetTheme(t) => self.update_settings(|s| s.theme = t),
-            Action::Refresh => crate::start_rescan(&self.shared, &self.tx),
+            Action::Refresh => {
+                crate::start_rescan(&self.shared, &self.tx);
+            }
             Action::MatchCase => {
                 self.update_settings(|s| s.match_case = !s.match_case);
                 self.search(cx);
@@ -351,6 +750,14 @@ impl SearchView {
             }
             Action::GlobalShortcut => self.set_dialog(Some(Dialog::Shortcut), window, cx),
             Action::StartWithSystem => crate::autostart::set(!crate::autostart::enabled()),
+            Action::Settings => self.set_dialog(Some(Dialog::Settings), window, cx),
+            Action::ExcludeFolder => {
+                if let Some(id) = self.selected_id() {
+                    // A folder excludes itself; a file excludes the folder around it.
+                    let path = if self.index.is_dir(id) { self.index.path(id) } else { self.index.dir_path(id) };
+                    self.add_exclusion(path);
+                }
+            }
             Action::SearchSyntax => self.set_dialog(Some(Dialog::Syntax), window, cx),
             Action::About => self.set_dialog(Some(Dialog::About), window, cx),
         }
@@ -361,7 +768,11 @@ impl SearchView {
         let k = &ev.keystroke;
         let m = &k.modifiers;
         let key = k.key.as_str();
-        if let Some(dialog) = self.dialog {
+        if let Some(dialog) = self.dialog.clone() {
+            if dialog == Dialog::Settings {
+                let plain_enter = key == "enter" && !(m.control || m.alt || m.platform);
+                return self.settings_key(key, plain_enter, window, cx);
+            }
             cx.stop_propagation();
             // Plain Enter/Esc closes; Enter with modifiers may be the new shortcut.
             if key == "escape" || (key == "enter" && !(m.control || m.alt || m.platform)) {
@@ -403,12 +814,13 @@ impl SearchView {
         }
         if self.context_menu.is_some() {
             cx.stop_propagation();
+            let items = self.context_items();
             match key {
                 "escape" => return self.set_context_menu(None, window, cx),
-                "down" => self.menu_hl = step_item(CONTEXT_ITEMS, self.menu_hl, 1),
-                "up" => self.menu_hl = step_item(CONTEXT_ITEMS, self.menu_hl, -1),
+                "down" => self.menu_hl = step_item(&items, self.menu_hl, 1),
+                "up" => self.menu_hl = step_item(&items, self.menu_hl, -1),
                 "enter" => {
-                    if let Some(Some((_, _, action))) = self.menu_hl.map(|i| CONTEXT_ITEMS[i]) {
+                    if let Some(Some((_, _, action))) = self.menu_hl.and_then(|i| items.get(i).copied()) {
                         return self.run_action(action, window, cx);
                     }
                 }
@@ -640,7 +1052,8 @@ impl SearchView {
     fn render_context_menu(&self, pos: Point<Pixels>, size: Size<Pixels>, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         // Keep the panel inside the window.
         const W: f32 = 240.;
-        let h = CONTEXT_ITEMS.len() as f32 * 25. + 10.;
+        let items = self.context_items();
+        let h = items.len() as f32 * 25. + 10.;
         let x = pos.x.clamp(px(0.), (size.width - px(W)).max(px(0.)));
         let y = pos.y.clamp(px(0.), (size.height - px(h)).max(px(0.)));
         let mut panel = div()
@@ -658,7 +1071,7 @@ impl SearchView {
             .occlude()
             // Keep the window-wide "click closes the menu" handler from seeing this click.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for (n, item) in CONTEXT_ITEMS.iter().enumerate() {
+        for (n, item) in items.iter().enumerate() {
             panel = panel.child(match *item {
                 None => div().h(px(1.)).my_1().bg(rgb(c.border)).into_any_element(),
                 Some((label, shortcut, action)) => div()
@@ -678,8 +1091,11 @@ impl SearchView {
         panel
     }
 
-    fn render_dialog(&self, dialog: Dialog, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, body): (String, String) = match dialog {
+    fn render_dialog(&self, dialog: Dialog, c: Colors, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if dialog == Dialog::Settings {
+            return self.render_settings(c, cx).into_any_element();
+        }
+        let (title, body): (String, String) = match &dialog {
             Dialog::Shortcut => {
                 let current = self.shared.hotkey_desc.lock().unwrap().clone();
                 let current = if current.is_empty() { "not set".to_string() } else { current };
@@ -690,10 +1106,26 @@ impl SearchView {
             Dialog::About => (
                 format!("About {APP_NAME}"),
                 format!(
-                    "{APP_NAME} {}\n\nLocate files and folders by name instantly.\n\nIndexes ext4, NTFS, FAT and exFAT drives.",
+                    "{APP_NAME} {}\n\nLocate files and folders by name instantly.\n\nIndexes local drives and mounted network shares.",
                     env!("CARGO_PKG_VERSION")
                 ),
             ),
+            Dialog::LiveUpdates => (
+                "Live Updates".into(),
+                format!(
+                    "{APP_NAME} can keep its index up to date as files change.\n\n\
+                     That needs a small root helper that watches the file systems\n\
+                     (fanotify); your desktop asks for your password once per login.\n\
+                     You can change this later in Tools → Settings….\n\n\
+                     Enable live updates?"
+                ),
+            ),
+            Dialog::LiveUpdatesError(e) => (
+                "Live Updates".into(),
+                format!("Could not start the file system helper:\n\n{e}\n\nLive updates are off."),
+            ),
+            // render_dialog returns early for this one.
+            Dialog::Settings => unreachable!(),
         };
         div()
             .id("dialog-backdrop")
@@ -717,23 +1149,30 @@ impl SearchView {
                     .border_color(rgb(c.border))
                     .shadow_lg()
                     .child(div().font_weight(gpui::FontWeight::BOLD).child(title))
-                    .children(body.lines().map(|l| {
-                        div().text_sm().min_h(px(8.)).whitespace_nowrap().child(l.to_string())
-                    }))
-                    .child(
-                        div().flex().justify_end().child(
-                            div()
-                                .id("dialog-ok")
-                                .px_4()
-                                .py_1()
-                                .border_1()
-                                .border_color(rgb(c.input_border))
-                                .hover(|d| d.bg(rgb(c.hover)))
-                                .on_click(cx.listener(|this, _, window, cx| this.set_dialog(None, window, cx)))
-                                .child("OK"),
+                    .child(div()
+                        .children(body.lines().map(|l| {
+                            div().text_sm().min_h(px(8.)).whitespace_nowrap().child(l.to_string())
+                        }))
+                        .into_any_element())
+                    .child(match dialog {
+                        Dialog::LiveUpdates => div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(self.dialog_button("Not now", "dialog-not-now", c, cx, |this, window, cx| {
+                                this.set_dialog(None, window, cx);
+                                this.set_live_updates(false, window, cx);
+                            }))
+                            .child(self.dialog_button("Enable", "dialog-enable", c, cx, |this, window, cx| {
+                                this.set_dialog(None, window, cx);
+                                this.set_live_updates(true, window, cx);
+                            })),
+                        _ => div().flex().justify_end().child(
+                            self.dialog_button("OK", "dialog-ok", c, cx, |this, window, cx| this.set_dialog(None, window, cx)),
                         ),
-                    ),
+                    }),
             )
+            .into_any_element()
     }
 
     fn status_text(&mut self) -> String {
@@ -777,6 +1216,14 @@ impl Render for SearchView {
                 input.colors = input_colors(c);
                 cx.notify();
             });
+            self.excl_input.update(cx, |input, cx| {
+                input.colors = input_colors(c);
+                cx.notify();
+            });
+            self.net_input.update(cx, |input, cx| {
+                input.colors = input_colors(c);
+                cx.notify();
+            });
         }
 
         let title = if self.query.is_empty() { APP_NAME.to_string() } else { format!("{} - {APP_NAME}", self.query) };
@@ -784,7 +1231,8 @@ impl Render for SearchView {
             window.set_window_title(&title);
             self.title = title.clone();
         }
-        let scanning = self.shared.scanning.load(std::sync::atomic::Ordering::Relaxed);
+        let scanning = self.shared.scan_gen.load(std::sync::atomic::Ordering::Relaxed)
+            != self.shared.scan_done.load(std::sync::atomic::Ordering::Relaxed);
         let count = format!(
             "{}{}{} objects",
             self.sort_note.as_deref().map(|n| format!("{n}   ")).unwrap_or_default(),
@@ -1018,7 +1466,7 @@ impl Render for SearchView {
             .when_some(self.context_menu, |d, pos| {
                 d.child(self.render_context_menu(pos, window.bounds().size, c, cx))
             })
-            .when_some(self.dialog, |d, dialog| d.child(self.render_dialog(dialog, c, cx)))
+            .when_some(self.dialog.clone(), |d, dialog| d.child(self.render_dialog(dialog, c, cx)))
             // Last, so the handles sit above the title bar, scrollbar and dialogs.
             .when(
                 matches!(window.window_decorations(), Decorations::Client { .. }) && !window.is_maximized(),
@@ -1196,6 +1644,73 @@ fn file_uri(path: &Path) -> String {
 
 /// Opens the window and runs until Quit (returns true). When the window is closed (tray mode,
 /// Alt+F4) the app keeps running and the next toggle opens a new window.
+/// Mounts `url` with the desktop's gio and returns the new mount point under
+/// $XDG_RUNTIME_DIR/gvfs. gio blocks while the desktop may show a credential prompt;
+/// give up after 3 minutes.
+fn mount_network(url: &str) -> Result<String, String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| "XDG_RUNTIME_DIR is not set; cannot find the desktop's mount point.".to_string())?;
+    let gvfs = Path::new(&runtime).join("gvfs");
+    let entries = |dir: &Path| -> std::collections::HashSet<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+            .unwrap_or_default()
+    };
+    let before = entries(&gvfs);
+    let err_file = std::env::temp_dir().join(format!(
+        "anything-gio-{}-{:?}.err",
+        std::process::id(),
+        std::time::Instant::now()
+    ));
+    let mut child = std::process::Command::new("gio")
+        .arg("mount")
+        .arg(url)
+        .stderr(std::process::Stdio::from(
+            std::fs::File::create(&err_file).map_err(|e| format!("cannot create the gio log: {e}"))?,
+        ))
+        .spawn()
+        .map_err(|e| format!("cannot run gio: {e} — is it installed?"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    std::fs::remove_file(&err_file).ok();
+                    return Err("The desktop did not finish mounting within 3 minutes; was a credential prompt answered?".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => {
+                std::fs::remove_file(&err_file).ok();
+                return Err(format!("gio: {e}"));
+            }
+        }
+    };
+    let err = std::fs::read_to_string(&err_file).unwrap_or_default();
+    std::fs::remove_file(&err_file).ok();
+    if !status.success() {
+        let err = err.trim();
+        return Err(if err.is_empty() {
+            "The desktop could not mount the share.".into()
+        } else {
+            err.to_string()
+        });
+    }
+    // The share appears as a new entry in the desktop's gvfs mount directory. If several
+    // appeared at once (another app mounted something too), take the first directory.
+    for _ in 0..50 {
+        let new: Vec<PathBuf> = entries(&gvfs).into_iter().filter(|p| !before.contains(p)).collect();
+        if let Some(p) = new.into_iter().find(|p| p.is_dir()) {
+            return Ok(p.to_string_lossy().into_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err("The share mounted, but its mount point could not be found.".into())
+}
+
 pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> bool {
     let quit = Rc::new(Cell::new(false));
     let (quit2, quit3) = (quit.clone(), quit.clone());
@@ -1238,6 +1753,12 @@ pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> bool {
                                 view.reload_index(cx);
                                 true
                             }
+                            Msg::NetDone(err) => {
+                                view.net_busy = false;
+                                view.net_msg = err.clone();
+                                cx.notify();
+                                true
+                            }
                         })
                         .ok()
                         .filter(|done| *done)
@@ -1257,8 +1778,11 @@ pub fn run(shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> bool {
                         quit.set(true);
                         cx.update(|cx| cx.quit()).ok();
                     }
-                    Msg::Rescan => crate::start_rescan(&shared2, &tx2),
+                    Msg::Rescan => {
+                        crate::start_rescan(&shared2, &tx2);
+                    }
                     Msg::IndexReady => {} // a new window loads the current index
+                    Msg::NetDone(_) => {} // the next window shows the saved state
                 }
             }
         })
@@ -1318,6 +1842,8 @@ fn open_window(shared: Arc<Shared>, tx: Sender<Msg>, quit2: Rc<Cell<bool>>, cx: 
                 });
                 cx.new(|cx| {
                     let input = cx.new(|cx| TextInput::new(input_colors(LIGHT), cx));
+                    let excl_input = cx.new(|cx| TextInput::new(input_colors(LIGHT), cx));
+                    let net_input = cx.new(|cx| TextInput::new(input_colors(LIGHT), cx));
                     let on_change = cx.subscribe(&input, |this: &mut SearchView, input, _: &text_input::Changed, cx| {
                         this.query = input.read(cx).text().to_string();
                         this.search(cx);
@@ -1330,6 +1856,11 @@ fn open_window(shared: Arc<Shared>, tx: Sender<Msg>, quit2: Rc<Cell<bool>>, cx: 
                         quit: quit2.clone(),
                         query: String::new(),
                         input: input.clone(),
+                        excl_input,
+                        net_input,
+                        settings_tab: 0,
+                        net_msg: None,
+                        net_busy: false,
                         shortcut_msg: None,
                         results: Arc::default(),
                         selected: 0,
@@ -1351,6 +1882,10 @@ fn open_window(shared: Arc<Shared>, tx: Sender<Msg>, quit2: Rc<Cell<bool>>, cx: 
                         ],
                     };
                     window.focus(&input.read(cx).focus_handle);
+                    // First run: ask about live updates before the helper is allowed to watch.
+                    if shared.first_run.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        view.dialog = Some(Dialog::LiveUpdates);
+                    }
                     // Mutter ignores activation of a surface that is not mapped yet; activate again
                     // (with the same token) once frames have been drawn.
                     window.on_next_frame(|window, _| window.on_next_frame(|window, _| window.activate_window()));

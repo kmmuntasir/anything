@@ -89,7 +89,7 @@ gnome-extensions enable ubuntu-appindicators@ubuntu.com
 | Up / Down / PgUp / PgDn     | Move the selection                                |
 | Enter or double-click row   | Open the item                                     |
 | Ctrl+Enter or double-click path | Open the containing folder with the item selected |
-| Right-click a row           | Its context menu (Open, Open Containing Folder, Copy Name, Copy Full Path) |
+| Right-click a row           | Its context menu (Open, Open Containing Folder, Copy Name, Copy Full Path, Exclude Folder) |
 | Ctrl+Shift+C                | Copy the full path                                |
 | Ctrl+I / Ctrl+U             | Toggle Match Case / Match Path                    |
 | Esc or ✕                    | Hide the window (Anything stays in the tray)      |
@@ -112,6 +112,19 @@ Chosen from the menus and saved in `~/.config/anything/settings`:
   or a function key alone. On GNOME the change takes effect at once. On other desktops,
   change it in the desktop's keyboard settings.
 - **Tools → Start with System**: start in the tray at login. On by default.
+- **Tools → Settings…**: one dialog for three things.
+  - **Live Updates**: keeps the index current as files change, using a small helper that
+    watches the file system through the kernel's fanotify interface. On by default, but it
+    asks once for your administrator password per login session (through polkit). The
+    helper is installed with the .deb package; `./install.sh` does not install it. Turn it
+    off to fall back to the rebuild-only freshness below.
+  - **Excluded Folders**: folders the index skips, with everything under them. Add one here,
+    or with Exclude Folder on a row's context menu; remove one with ✕.
+  - **Network Folders**: shares the desktop mounts for Anything. Add a `smb://server/share`,
+    `ftp://host/…` or `sftp://host/…` address and the desktop (gio/gvfs) mounts it — the
+    password prompt is the desktop's, Anything never sees it — and the share is indexed like
+    a local drive. Shares mounted by the system (fstab, a file manager's "Connect to Server")
+    are listed and indexed automatically.
 
 The window size and position, column widths and sort order are remembered there too.
 
@@ -120,13 +133,18 @@ File icons come from your desktop icon theme, chosen by file extension.
 ## How it works
 
 - **Index**: every mounted ext2/3/4, NTFS (`ntfs3` or `ntfs-3g`/`fuseblk`), FAT, exFAT,
-  btrfs, xfs and f2fs file system is walked in parallel. Only names, parents and the
-  file/folder flag are stored; size and date are read lazily for visible rows. About 2 million
-  entries search in under 10 ms.
+  btrfs, xfs and f2fs file system, and mounted network shares (CIFS/SMB, NFS, 9p, sshfs),
+  is walked in parallel. Only names, parents and the file/folder flag are stored; size and
+  date are read lazily for visible rows. About 2 million entries search in under 10 ms.
+  Excluded folders (Tools → Excluded Folders…) and everything under them are skipped.
 - **Freshness**: the index is saved to `~/.cache/anything/index.bin` so it is
-  available right after login. It is rebuilt in the background at start-up, whenever the
-  window is shown and the index is more than 2 minutes old, and on F5. There are no live
-  file-system notifications (the kernel only offers those for whole disks to root).
+  available right after login. With Live Updates on, a small root helper (installed by the
+  .deb, started through polkit with one password per login session) watches the file
+  system with the kernel's fanotify interface; a moment after files change, Anything
+  rebuilds the index in the background. Without it, the index is rebuilt at start-up,
+  every 10 minutes while Anything runs, whenever the window is shown and the index is more
+  than 2 minutes old, and on F5. Either way, a missed or dropped fanotify event is
+  corrected by the next periodic rebuild.
 - **Global shortcut**: Wayland does not let apps grab keys, so the shortcut is requested from
   the XDG GlobalShortcuts portal. Each key press comes with an XDG activation token, which
   lets the window take focus despite GNOME's focus-stealing prevention.

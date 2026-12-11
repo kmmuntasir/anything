@@ -37,19 +37,27 @@ pub struct Settings {
     pub theme: Theme,
     pub match_case: bool,
     pub match_path: bool,
+    /// Keep the index up to date as files change, using the root fanotify helper.
+    pub live_updates: bool,
     /// Last window bounds (x, y, width, height in logical pixels), restored on open.
     pub window: Option<[f32; 4]>,
     /// Widths of the Name, Path and Size columns, in logical pixels.
     pub columns: [f32; 3],
     /// Sort column, and whether the order is descending.
     pub sort: (SortKey, bool),
+    /// Paths hidden from the index, together with everything under them. Stored as text,
+    /// so a path that is not valid UTF-8 does not survive a reload.
+    pub excludes: Vec<PathBuf>,
+    /// Network folders the user added, as (smb://… or ftp://… URL, local mount point).
+    /// The desktop (gio/gvfs) mounts the share; Anything indexes the mount point.
+    pub network: Vec<(String, String)>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             hotkey: crate::hotkey::DEFAULT.into(),
-            theme: Theme::System, match_case: false, match_path: false, window: None, columns: COLUMNS, sort: (SortKey::Name, false) }
+            theme: Theme::System, match_case: false, match_path: false, live_updates: true, window: None, columns: COLUMNS, sort: (SortKey::Name, false), excludes: Vec::new(), network: Vec::new() }
     }
 }
 
@@ -71,6 +79,21 @@ impl Settings {
                 ("theme", "dark") => s.theme = Theme::Dark,
                 ("match_case", v) => s.match_case = v == "true",
                 ("match_path", v) => s.match_path = v == "true",
+                ("live_updates", v) => s.live_updates = v == "true",
+                // One `excludes=` line per path; repeated lines accumulate.
+                ("excludes", v) => {
+                    let p = PathBuf::from(v);
+                    if !v.is_empty() && !s.excludes.contains(&p) {
+                        s.excludes.push(p);
+                    }
+                }
+                // One `network=<url>|<mount point>` line per entry.
+                ("network", v) => {
+                    let (url, mount) = v.split_once('|').unwrap_or((v, ""));
+                    if !url.is_empty() && !s.network.iter().any(|(u, _)| u == url) {
+                        s.network.push((url.into(), mount.into()));
+                    }
+                }
                 ("window", v) => {
                     let n: Vec<f32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
                     s.window = <[f32; 4]>::try_from(n).ok().filter(|w| w[2] > 0. && w[3] > 0.);
@@ -103,14 +126,27 @@ impl Settings {
         let window = self.window.map(|[x, y, w, h]| format!("window={x},{y},{w},{h}\n")).unwrap_or_default();
         let [c0, c1, c2] = self.columns;
         let (key, desc) = self.sort;
+        let excludes: String =
+            self.excludes.iter().map(|e| format!("excludes={}\n", e.display())).collect();
+        let network: String = self
+            .network
+            .iter()
+            .map(|(url, mount)| format!("network={url}|{mount}\n"))
+            .collect();
         format!(
-            "hotkey={}\ntheme={theme}\nmatch_case={}\nmatch_path={}\ncolumns={c0},{c1},{c2}\nsort={},{}\n{window}",
+            "hotkey={}\ntheme={theme}\nmatch_case={}\nmatch_path={}\nlive_updates={}\ncolumns={c0},{c1},{c2}\nsort={},{}\n{window}{excludes}{network}",
             self.hotkey,
             self.match_case,
             self.match_path,
+            self.live_updates,
             key.id(),
             if desc { "desc" } else { "asc" }
         )
+    }
+
+    /// True when no settings file exists yet, i.e. this is the first run.
+    pub fn exists() -> bool {
+        path().exists()
     }
 
     pub fn load() -> Settings {
@@ -140,11 +176,27 @@ mod tests {
             theme: Theme::Dark,
             match_case: true,
             match_path: false,
+            live_updates: false,
             window: Some([10., -20.5, 1000., 620.]),
             columns: [200., 300.5, 80.],
             sort: (SortKey::Date, true),
+            excludes: vec![PathBuf::from("/home/x/Downloads"), PathBuf::from("/snap")],
+            network: vec![("smb://server/music".into(), "/run/user/1000/gvfs/smb-share:server=server,share=music".into())],
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse("theme=purple\ngarbage\n"), Settings::default());
+        assert!(Settings::default().live_updates);
+        // Repeated `excludes=` lines accumulate; duplicates and empties are dropped.
+        let s = Settings::parse("excludes=/a\nexcludes=/b\nexcludes=/a\nexcludes=\n");
+        assert_eq!(s.excludes, [PathBuf::from("/a"), PathBuf::from("/b")]);
+        // Repeated `network=` lines accumulate; the same URL twice is dropped.
+        let s = Settings::parse("network=smb://a/x|/m/a\nnetwork=smb://b/y|/m/b\nnetwork=smb://a/x|/other\nnetwork=|/none\n");
+        assert_eq!(
+            s.network,
+            [
+                ("smb://a/x".to_string(), "/m/a".to_string()),
+                ("smb://b/y".to_string(), "/m/b".to_string()),
+            ]
+        );
     }
 }
