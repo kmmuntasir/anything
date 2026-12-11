@@ -1,15 +1,15 @@
 Package: anything
-Version: 0.4.1
+Version: 0.4.2
 Architecture: amd64
 Maintainer: Muntasir Billah Munna <kmmuntasir@gmail.com>
 Installed-Size: 25688
 Depends: libc6, libgcc-s1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0, libglib2.0-bin, xdg-utils, polkitd | policykit-1
 Recommends: mesa-vulkan-drivers | vulkan-icd, xdg-desktop-portal, gnome-shell-extension-appindicator
-Filename: pool/main/anything_0.4.1_amd64.deb
-Size: 7494772
-MD5sum: d0c3682f924468f947b5b23521a84eaf
-SHA1: c37a6a2b921061aa69b990fcfeb6628827dc7d8c
-SHA256: 5575f1bb26032ae77e807c8542259699a5f5e5ed6318e803447e28c4e405015e
+Filename: pool/main/anything_0.4.2_amd64.deb
+Size: 7493798
+MD5sum: 46dc3b768aa772da3c49eda027230f1e
+SHA1: 777c8f28f5d365550260e30c35ffa251a2789ca2
+SHA256: a196098b745d918661a8c10a0aea8f6e95dbf1728e1004731ea65020f55eb7f1
 Section: utils
 Priority: optional
 Homepage: https://github.com/kmmuntasir/anything
