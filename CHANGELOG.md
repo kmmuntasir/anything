@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.0] - 2026-12-12
+
+- Live index updates: a small root helper (installed by the .deb, started through polkit
+  with one administrator password per login session) watches the file systems with
+  fanotify, and the index follows file changes as they happen. The first run asks before
+  the helper may start; Tools → Settings… turns it on or off. Without it, the index is
+  rebuilt every 10 minutes, when the window opens, and on F5.
+- Excluded folders: hide a folder and everything under it from search — from Settings… or
+  with Exclude Folder on a row's context menu. Excluded rows disappear at once, without a
+  rescan; the next rebuild leaves them out of the index for good.
+- Network shares: mounted SMB/CIFS, NFS, 9p and sshfs shares are indexed like local drives.
+  Tools → Settings… → Network Folders mounts an `smb://`, `ftp://` or `sftp://` address
+  through the desktop — the credential prompt is the desktop's, Anything never sees it —
+  and indexes the share; shares mounted by the system are listed automatically.
+- Tools → Settings…: Live Updates, Excluded Folders and Network Folders in one dialog.
+- A rescan stuck on an unresponsive network mount is abandoned after 15 minutes instead of
+  blocking every future rescan.
+
 ## [0.3.0] - 2026-12-09
 
 - Everything-style search syntax: quoted phrases (`"foo bar"`), exclusion (`-draft`), whole-name
