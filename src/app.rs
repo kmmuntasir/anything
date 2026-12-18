@@ -1,7 +1,7 @@
 //! App state shared by the tray, the window and the watcher: the index cache, the
 //! message channel and the rescan machinery.
 
-use crate::index::{self, Index};
+use crate::index::{self, Index, UpdateCtx};
 use crate::settings;
 use crate::watch;
 use async_channel::Sender;
@@ -130,6 +130,46 @@ pub fn rescan_or_queue(shared: &Arc<Shared>, tx: &Sender<Msg>) {
     if !start_rescan(shared, tx) {
         shared.rescan_pending.store(true, Ordering::SeqCst);
     }
+}
+
+/// Applies one incremental update: re-reads only the directories the live watcher
+/// reported, instead of rebuilding the whole index. Runs on its own thread.
+///
+/// The update mutates the index in place, which needs it uniquely owned. Every reader —
+/// search tasks, window reads — clones the [`Arc`] under the same lock the mutation
+/// holds, and [`Arc::get_mut`] only succeeds while no clone exists: a clone can neither
+/// be created mid-mutation nor coexist with one, so no reader can observe a half-applied
+/// update. When the index cannot be taken within the deadline, or the update reports it
+/// could not keep up with the burst, a full rescan follows.
+pub fn apply_dirs(shared: &Arc<Shared>, tx: &Sender<Msg>, dirs: Vec<PathBuf>) {
+    let (shared, tx) = (shared.clone(), tx.clone());
+    std::thread::spawn(move || {
+        // The same rules a fresh scan applies: the user's excludes, and no walk into
+        // another mount point. Read before touching the index lock — no nesting.
+        let excludes = shared.settings.lock().unwrap().excludes.clone();
+        let (_, all_mounts) = index::mounts();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stats = loop {
+            let mut guard = shared.index.lock().unwrap();
+            let Some(idx) = Arc::get_mut(&mut guard) else {
+                drop(guard);
+                if Instant::now() >= deadline {
+                    rescan_or_queue(&shared, &tx);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            break idx.update_dirs(&dirs, &UpdateCtx { excludes: &excludes, skip: &all_mounts });
+        }; // the index lock is released here
+        // Windows re-search against the updated index…
+        tx.send_blocking(Msg::IndexReady).ok();
+        // …and a full rescan repairs the rest when the update gave up on part of the
+        // burst (queue overflow, unresolvable paths, too many closure rounds).
+        if stats.fallback || stats.unresolved * 2 > dirs.len() {
+            rescan_or_queue(&shared, &tx);
+        }
+    });
 }
 
 /// Rescans if the index is older than STALE_AFTER (called whenever the window is shown).

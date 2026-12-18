@@ -183,7 +183,6 @@ struct SearchView {
     net_busy: bool,
     /// Result of the last shortcut change, shown in the Global Shortcut dialog.
     shortcut_msg: Option<String>,
-    index: Arc<Index>,
     results: Arc<Vec<u32>>,
     selected: usize,
     focus: FocusHandle,
@@ -233,8 +232,17 @@ impl SearchView {
         s.save();
     }
 
+    /// A stable snapshot of the current index. The live index lives behind
+    /// [`Shared::index`]: full rescans swap it wholesale, incremental live updates mutate
+    /// it in place under the lock. Cloning the [`Arc`] takes the lock for microseconds,
+    /// and every read then works against its own copy — so reads never observe a
+    /// half-applied update.
+    fn index(&self) -> Arc<Index> {
+        self.shared.index.lock().unwrap().clone()
+    }
+
     fn search(&mut self, cx: &mut Context<Self>) {
-        let index = self.index.clone();
+        let index = self.index();
         let query = self.query.clone();
         let s = self.settings();
         self.search_task = Some(cx.spawn(async move |this, cx| {
@@ -261,8 +269,10 @@ impl SearchView {
         }));
     }
 
+    /// The index is newer (full rescan or incremental live update): re-search against
+    /// it. Reads always snapshot the current index, so nothing else needs refreshing
+    /// here but the lazily filled metadata cache.
     fn reload_index(&mut self, cx: &mut Context<Self>) {
-        self.index = self.shared.index.lock().unwrap().clone();
         self.meta.clear();
         self.search(cx);
     }
@@ -735,13 +745,13 @@ impl SearchView {
 
     fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         self.set_menu(None, window, cx);
-        let selected = self.selected_id().map(|id| self.index.path(id));
+        let selected = self.selected_id().map(|id| self.index().path(id));
         match action {
             Action::Open => selected.iter().for_each(|p| open_path(p)),
             Action::OpenPath => selected.iter().for_each(|p| open_location(p)),
             Action::CopyName => {
                 if let Some(id) = self.selected_id() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.index.name(id)));
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.index().name(id)));
                 }
             }
             Action::CopyPath => {
@@ -775,7 +785,8 @@ impl SearchView {
             Action::ExcludeFolder => {
                 if let Some(id) = self.selected_id() {
                     // A folder excludes itself; a file excludes the folder around it.
-                    let path = if self.index.is_dir(id) { self.index.path(id) } else { self.index.dir_path(id) };
+                    let index = self.index();
+                    let path = if index.is_dir(id) { index.path(id) } else { index.dir_path(id) };
                     self.add_exclusion(path, cx);
                 }
             }
@@ -888,7 +899,7 @@ impl SearchView {
     }
 
     fn meta(&mut self, id: u32) -> Option<(u64, i64)> {
-        let index = &self.index;
+        let index = self.index();
         *self.meta.entry(id).or_insert_with(|| {
             use std::os::unix::fs::MetadataExt;
             let md = std::fs::symlink_metadata(index.path(id)).ok()?;
@@ -898,16 +909,17 @@ impl SearchView {
 
     fn render_row(&mut self, ix: usize, c: Colors, cols: [f32; 3], cx: &mut Context<Self>) -> gpui::AnyElement {
         let id = self.results[ix];
-        let is_dir = self.index.is_dir(id);
+        let index = self.index();
+        let is_dir = index.is_dir(id);
         let meta = self.meta(id);
         let size = match meta {
             Some((len, _)) if !is_dir => kb(len),
             _ => String::new(),
         };
         let date = meta.map(|(_, t)| local_time(t)).unwrap_or_default();
-        let name = self.index.name(id);
+        let name = index.name(id);
         let icon = crate::icons::icon_for(&name, is_dir);
-        let dir = self.index.dir_path(id).to_string_lossy().into_owned();
+        let dir = index.dir_path(id).to_string_lossy().into_owned();
         let selected = ix == self.selected;
 
         div()
@@ -923,7 +935,7 @@ impl SearchView {
                 this.refocus(window, cx);
                 this.selected = ix;
                 if ev.click_count() >= 2 {
-                    open_path(&this.index.path(this.results[ix]));
+                    open_path(&this.index().path(this.results[ix]));
                 }
                 cx.notify();
             }))
@@ -952,7 +964,7 @@ impl SearchView {
                     // Double-clicking the path opens the containing folder with the item selected.
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         if ev.click_count() >= 2 {
-                            open_location(&this.index.path(this.results[ix]));
+                            open_location(&this.index().path(this.results[ix]));
                             cx.stop_propagation();
                         }
                     })),
@@ -1200,14 +1212,15 @@ impl SearchView {
     fn status_text(&mut self) -> String {
         let Some(id) = self.selected_id() else { return String::new() };
         let mut parts = Vec::new();
+        let index = self.index();
         let meta = self.meta(id);
-        if let Some((len, _)) = meta.filter(|_| !self.index.is_dir(id)) {
+        if let Some((len, _)) = meta.filter(|_| !index.is_dir(id)) {
             parts.push(format!("Size: {}", kb(len)));
         }
         if let Some((_, t)) = meta {
             parts.push(format!("Date Modified: {}", local_time(t)));
         }
-        parts.push(format!("Path: {}", self.index.dir_path(id).display()));
+        parts.push(format!("Path: {}", index.dir_path(id).display()));
         parts.join(", ")
     }
 }
@@ -1895,7 +1908,6 @@ fn open_window(shared: Arc<Shared>, tx: Sender<Msg>, quit2: Rc<Cell<bool>>, cx: 
                         cx.notify();
                     });
                     let mut view = SearchView {
-                        index: shared.index.lock().unwrap().clone(),
                         shared: shared.clone(),
                         tx: tx.clone(),
                         quit: quit2.clone(),

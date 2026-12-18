@@ -85,14 +85,29 @@ impl Index {
         id
     }
 
+    /// The entry for `id`, or `None` when the id is out of range.
+    ///
+    /// The window renders `results` (a list of ids) computed by the last search, while the
+    /// index underneath is updated live: an incremental update can dead-mark an id and a
+    /// rescan replaces the whole index (reassigning ids) before the re-search that refreshes
+    /// `results` completes. A render in that window can therefore name an id that is stale,
+    /// so every read below tolerates an out-of-range id instead of panicking.
+    fn entry(&self, id: u32) -> Option<&Entry> {
+        self.entries.get(id as usize)
+    }
+
     fn name_bytes(&self, id: u32) -> &[u8] {
-        let e = &self.entries[id as usize];
-        &self.names[e.name as usize..e.name as usize + e.name_len as usize]
+        match self.entry(id) {
+            Some(e) => &self.names[e.name as usize..e.name as usize + e.name_len as usize],
+            None => &[],
+        }
     }
 
     fn lower_bytes(&self, id: u32) -> &[u8] {
-        let e = &self.entries[id as usize];
-        &self.lower[e.lower as usize..e.lower as usize + e.lower_len as usize]
+        match self.entry(id) {
+            Some(e) => &self.lower[e.lower as usize..e.lower as usize + e.lower_len as usize],
+            None => &[],
+        }
     }
 
     pub fn name(&self, id: u32) -> String {
@@ -100,15 +115,21 @@ impl Index {
     }
 
     pub fn is_dir(&self, id: u32) -> bool {
-        self.entries[id as usize].is_dir
+        self.entry(id).is_some_and(|e| e.is_dir)
     }
 
     /// Joins the chain of ancestor names, using `part` to pick raw or lowercased names.
     fn join<'a>(&'a self, id: u32, part: impl Fn(&'a Self, u32) -> &'a [u8]) -> Vec<u8> {
+        if self.entry(id).is_none() {
+            return Vec::new();
+        }
         let mut chain = vec![id];
         let mut cur = id;
-        while self.entries[cur as usize].parent != NO_PARENT {
-            cur = self.entries[cur as usize].parent;
+        while let Some(e) = self.entry(cur) {
+            if e.parent == NO_PARENT {
+                break;
+            }
+            cur = e.parent;
             chain.push(cur);
         }
         let mut out = Vec::with_capacity(128);
@@ -127,7 +148,10 @@ impl Index {
 
     /// Path of the folder containing `id`.
     pub fn dir_path(&self, id: u32) -> PathBuf {
-        self.path(self.entries[id as usize].parent)
+        match self.entry(id) {
+            Some(e) => self.path(e.parent),
+            None => PathBuf::new(),
+        }
     }
 
     /// Parses the query (see [`crate::query`]) and keeps the entries every term accepts,
@@ -1310,6 +1334,50 @@ mod tests {
         assert_eq!(idx.search("deep", false, false, false, &[]).len(), 1);
         // The fresh siblings are untouched.
         assert_eq!(idx.search("f000.txt", false, false, false, &[]).len(), 1);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn stale_ids_do_not_panic() {
+        // The window renders `results` (ids) from the last search while the index is
+        // updated live underneath: an incremental update dead-marks ids and a rescan
+        // replaces the index (reassigning ids) before the re-search that refreshes
+        // `results` completes. A render in that window reads stale ids, so every accessor
+        // must tolerate an out-of-range id or a NO_PARENT chain instead of panicking.
+        let base = std::env::temp_dir().join(format!("evl-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Alpha")).unwrap();
+        std::fs::write(base.join("Alpha/file.txt"), "x").unwrap();
+        let mut idx = scan_roots(std::slice::from_ref(&base), &HashSet::new(), &[]);
+
+        // Out-of-range ids, as a smaller rescan would leave behind.
+        let past = idx.entries.len() as u32 + 100;
+        for id in [past, u32::MAX, 0xdead_beef] {
+            assert_eq!(idx.name(id), "");
+            assert!(!idx.is_dir(id));
+            assert!(idx.path(id).as_os_str().is_empty());
+            assert!(idx.dir_path(id).as_os_str().is_empty());
+        }
+
+        // A root's parent is NO_PARENT, the same state a dead-marked entry is left in:
+        // dir_path must not walk off the end chasing it.
+        let root = idx.roots[0];
+        assert!(idx.dir_path(root).as_os_str().is_empty());
+
+        // The real dead-mark path: delete a file, re-read its directory, then read the id.
+        let file_id = idx.search("file.txt", false, false, false, &[])[0];
+        std::fs::remove_file(base.join("Alpha/file.txt")).unwrap();
+        let skip: HashSet<PathBuf> = HashSet::new();
+        let ctx = UpdateCtx { excludes: &[], skip: &skip };
+        idx.update_dirs(&[base.join("Alpha")], &ctx);
+        assert!(idx.search("file.txt", false, false, false, &[]).is_empty());
+        // Gone from search, but a render still holding the old id reads it safely: the
+        // name bytes persist, the parent chain stops at NO_PARENT, so no path is built.
+        let _ = idx.name(file_id);
+        let _ = idx.is_dir(file_id);
+        let _ = idx.path(file_id);
+        assert!(idx.dir_path(file_id).as_os_str().is_empty());
 
         std::fs::remove_dir_all(&base).unwrap();
     }
