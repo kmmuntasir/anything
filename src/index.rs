@@ -1,8 +1,9 @@
 //! In-memory file name index: one entry per file/dir, names in byte arenas, parents by id.
 
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -39,9 +40,25 @@ pub struct Index {
     lower: Vec<u8>,
     /// Non-root ids sorted by lowercased name, so search results come out sorted.
     order: Vec<u32>,
+    /// Directory entries by (parent id, hash of the name bytes) → candidate ids, for the
+    /// O(1) (parent, name) lookups incremental updates need. Roots are not in it (they are
+    /// in [`Index::roots`]). `None` until built: a fresh scan fills it as entries push;
+    /// a loaded index builds it lazily on the first update. Never persisted — a full
+    /// rescan rebuilds everything, and between rescans the churn is small.
+    dirs: Option<HashMap<(u32, u64), Vec<u32>>>,
+    /// Root entry ids (mount paths), in scan order.
+    roots: Vec<u32>,
 }
 
 impl Index {
+    /// An index being scanned: the directory map starts empty and fills as entries push.
+    fn new() -> Index {
+        Index {
+            dirs: Some(HashMap::new()),
+            ..Default::default()
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.order.len()
     }
@@ -58,6 +75,13 @@ impl Index {
         });
         self.names.extend_from_slice(name);
         self.lower.extend_from_slice(lower);
+        if parent == NO_PARENT {
+            self.roots.push(id);
+        } else if is_dir {
+            if let Some(map) = &mut self.dirs {
+                map.entry(dir_key(parent, name)).or_default().push(id);
+            }
+        }
         id
     }
 
@@ -109,12 +133,20 @@ impl Index {
     /// Parses the query (see [`crate::query`]) and keeps the entries every term accepts,
     /// in name order. A term containing '/' is matched against the full path; `parent:`
     /// against the containing folder; `ext:` against the extension; `-term` excludes.
+    /// `size:`/`dm:` filters are not checked here — see [`crate::query::Query::needs_stats`].
     ///
     /// Entries under an excluded path are dropped here too, so a fresh exclusion hides
     /// its rows at once — before the next rebuild has left them out of the index. The
     /// test is the scan's, so what is shown and what would be indexed always agree.
-    pub fn search(&self, query: &str, match_case: bool, match_path: bool, excludes: &[PathBuf]) -> Vec<u32> {
-        let q = crate::query::Query::parse(query, match_case, match_path);
+    pub fn search(
+        &self,
+        query: &str,
+        match_case: bool,
+        match_path: bool,
+        match_word: bool,
+        excludes: &[PathBuf],
+    ) -> Vec<u32> {
+        let q = crate::query::Query::parse(query, match_case, match_path, match_word);
         let part: fn(&Self, u32) -> &[u8] = if match_case { Self::name_bytes } else { Self::lower_bytes };
         let hidden = |this: &Self, id: u32| !excludes.is_empty() && excluded(&this.path(id), excludes);
         if q.is_empty() {
@@ -145,6 +177,369 @@ impl Index {
     /// Sorts results by full path (folder, then name), ignoring case.
     pub fn sort_by_path(&self, ids: &mut [u32]) {
         ids.par_sort_by_cached_key(|&id| self.join(id, Self::lower_bytes));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Incremental updates: apply file-system changes for specific directories
+    // instead of re-walking everything. Same rules as a fresh scan, same results.
+    // ---------------------------------------------------------------------------
+
+    /// Builds the directory map from the entries (loaded indexes defer this until the
+    /// first update; a fresh scan fills it incrementally and never pays for this).
+    fn ensure_dirs(&mut self) {
+        if self.dirs.is_some() {
+            return;
+        }
+        let mut map: HashMap<(u32, u64), Vec<u32>> = HashMap::with_capacity(self.entries.len() / 8 + 16);
+        for (id, e) in self.entries.iter().enumerate() {
+            if e.is_dir && e.parent != NO_PARENT {
+                let name = &self.names[e.name as usize..e.name as usize + e.name_len as usize];
+                map.entry(dir_key(e.parent, name)).or_default().push(id as u32);
+            }
+        }
+        self.dirs = Some(map);
+    }
+
+    /// The directory entry named `name` under `parent`, if any. Hash collisions are
+    /// possible in principle; the raw bytes are verified, so a hit is always exact.
+    fn find_dir(&self, parent: u32, name: &[u8]) -> Option<u32> {
+        let ids = self.dirs.as_ref()?.get(&dir_key(parent, name))?;
+        ids.iter().copied().find(|&id| self.name_bytes(id) == name)
+    }
+
+    /// Removes a directory from the map. Call before re-parenting it (to NO_PARENT).
+    fn unmap_dir(&mut self, id: u32) {
+        // Take the map out: `name_bytes` below needs an immutable borrow of self.
+        let Some(mut map) = self.dirs.take() else { return };
+        let e = self.entries[id as usize];
+        if e.parent != NO_PARENT {
+            let key = dir_key(e.parent, self.name_bytes(id));
+            if let Some(ids) = map.get_mut(&key) {
+                ids.retain(|&x| x != id);
+                if ids.is_empty() {
+                    map.remove(&key);
+                }
+            }
+        }
+        self.dirs = Some(map);
+    }
+
+    /// Hides an entry from search by re-parenting it to NO_PARENT: roots are excluded from
+    /// `order`, so it leaves the results and `len()` at once. The arena bytes stay until
+    /// the next full rescan; the entry itself is inert. Directories leave the dir map.
+    fn kill(&mut self, dead: &mut HashSet<u32>, id: u32) {
+        if self.entries[id as usize].parent == NO_PARENT {
+            return;
+        }
+        if self.entries[id as usize].is_dir {
+            self.unmap_dir(id);
+        }
+        self.entries[id as usize].parent = NO_PARENT;
+        dead.insert(id);
+    }
+
+    /// Children of each id in `parents`, in index order. One sequential pass over the
+    /// entries reading only the parent field (a few ms for millions of entries).
+    fn children_of(&self, parents: &[u32]) -> HashMap<u32, Vec<u32>> {
+        let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (id, e) in self.entries.iter().enumerate() {
+            let p = e.parent;
+            if p != NO_PARENT && parents.iter().any(|&q| q == p) {
+                out.entry(p).or_default().push(id as u32);
+            }
+        }
+        out
+    }
+
+    /// Resolves an absolute path to its directory entry. `New(parent, from)` means the
+    /// path (or its tail) is not in the index yet: the directory at file-system path `from`
+    /// should be created under entry `parent`. `Foreign` = the path lies inside a mount
+    /// point that is not the chosen root — another file system's business. `Err` = no root
+    /// covers the path, or a file sits where a directory belongs: treat as unresolved.
+    fn resolve(&self, path: &Path, skip: &HashSet<PathBuf>) -> Result<Resolution, ()> {
+        let bytes = path.as_os_str().as_bytes();
+        // The deepest root whose mount path is a prefix (dead pseudo-roots from a previous
+        // session have plain-component names and never prefix-match an absolute path).
+        let mut best: Option<(u32, usize)> = None;
+        for &r in &self.roots {
+            let rn = self.name_bytes(r);
+            // The root "/" matches every absolute path; otherwise the path must equal the
+            // root or continue it at a separator ("/home" must not match "/homeextra").
+            let boundary = rn.len() == 1 || bytes.len() == rn.len() || bytes.get(rn.len()) == Some(&b'/');
+            if bytes.starts_with(rn) && boundary {
+                if best.is_none_or(|(_, l)| rn.len() > l) {
+                    best = Some((r, rn.len()));
+                }
+            }
+        }
+        let (root, rlen) = best.ok_or(())?;
+        let rel = &bytes[rlen..];
+        let rel = rel.strip_prefix(b"/").unwrap_or(rel);
+        let mut cur = root;
+        let mut i = 0;
+        while i < rel.len() {
+            let end = rel[i..].iter().position(|&b| b == b'/').map_or(rel.len(), |p| i + p);
+            let comp = &rel[i..end];
+            match self.find_dir(cur, comp) {
+                Some(id) if self.entries[id as usize].is_dir => cur = id,
+                Some(_) => return Err(()),
+                None => {
+                    // From this component on, everything is new on disk but missing here.
+                    let mut from = PathBuf::from(OsStr::from_bytes(&bytes[..rlen]));
+                    from.push(OsStr::from_bytes(&rel[..end]));
+                    // Never index into another file system: the missing piece lies strictly
+                    // inside a mount point that is not the chosen root. (The missing piece
+                    // being the mount point itself is fine: it gets an entry, no descent.)
+                    let root_bytes = &bytes[..rlen];
+                    if skip.iter().any(|m| {
+                        let mb = m.as_os_str().as_bytes();
+                        from.starts_with(m) && from.as_os_str().as_bytes() != mb && mb != root_bytes
+                    }) {
+                        return Ok(Resolution::Foreign);
+                    }
+                    return Ok(Resolution::New(cur, from));
+                }
+            }
+            i = end + 1;
+        }
+        Ok(Resolution::Found(cur))
+    }
+
+    /// Adds a directory that exists on disk but not in the index: its own entry under
+    /// `parent`, then everything below it — the same rules a fresh walk applies. A missing
+    /// piece that is itself a mount point gets its entry but is not descended into.
+    fn add_missing_dir(&mut self, dir: &Path, parent: u32, ctx: &UpdateCtx, stats: &mut UpdateStats) {
+        let Some(name) = dir.file_name() else { return };
+        // It must still be there: a late event for a directory already removed (and
+        // hidden by an earlier batch) must not re-add a dead-end entry.
+        let Ok(md) = std::fs::symlink_metadata(dir) else { return };
+        if !md.is_dir() {
+            return;
+        }
+        let lower = lowercase(name.as_bytes());
+        let id = self.push(parent, name.as_bytes(), &lower, true);
+        stats.added += 1;
+        if !ctx.skip.contains(dir) {
+            self.add_children(dir, id, ctx, stats);
+        }
+    }
+
+    /// Pushes the entries in `dir` under `parent_id`, recursing into directories that are
+    /// not mount points. Excluded paths are skipped and symlinks are not followed (dirent
+    /// file types only) — exactly like a fresh walk.
+    fn add_children(&mut self, dir: &Path, parent_id: u32, ctx: &UpdateCtx, stats: &mut UpdateStats) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let path = dir.join(&name);
+            if !ctx.excludes.is_empty() && excluded(&path, ctx.excludes) {
+                continue;
+            }
+            let lower = lowercase(name.as_bytes());
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let id = self.push(parent_id, name.as_bytes(), &lower, is_dir);
+            stats.added += 1;
+            if is_dir && !ctx.skip.contains(&path) {
+                self.add_children(&path, id, ctx, stats);
+            }
+        }
+    }
+
+    /// Adds one new child of a changed directory (and its subtree, when it is a directory).
+    fn add_child(
+        &mut self,
+        dir: &Path,
+        parent: u32,
+        name: &[u8],
+        is_dir: bool,
+        ctx: &UpdateCtx,
+        stats: &mut UpdateStats,
+    ) {
+        let lower = lowercase(name);
+        let id = self.push(parent, name, &lower, is_dir);
+        stats.added += 1;
+        if is_dir {
+            let path = dir.join(OsStr::from_bytes(name));
+            if !ctx.skip.contains(&path) {
+                self.add_children(&path, id, ctx, stats);
+            }
+        }
+    }
+
+    /// Applies file-system changes for the given directories: re-reads each, adds what is
+    /// new, hides what is gone, and keeps `order` sorted. This is the incremental half of
+    /// a full scan for the directories a watcher reported — cheap enough to run on every
+    /// burst, where a full scan would saturate the machine.
+    ///
+    /// `fallback: true` (or many `unresolved`) means the index may still be stale in ways
+    /// this could not repair; a full rescan should follow.
+    pub fn update_dirs(&mut self, dirs: &[PathBuf], ctx: &UpdateCtx) -> UpdateStats {
+        let mut stats = UpdateStats::default();
+        self.ensure_dirs();
+        let start = self.entries.len() as u32;
+        let mut dead: HashSet<u32> = HashSet::new();
+
+        // 1. Resolve every reported directory, creating subtrees that are new on disk.
+        let mut resolved: Vec<(PathBuf, u32)> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        for path in dirs {
+            if excluded(path, ctx.excludes) {
+                continue;
+            }
+            match self.resolve(path, ctx.skip) {
+                Ok(Resolution::Found(id)) => {
+                    if seen.insert(id) {
+                        resolved.push((path.clone(), id));
+                    }
+                }
+                Ok(Resolution::New(parent, from)) => {
+                    // A failure inside means the directory is gone or unreadable — the
+                    // same blindness a fresh scan has; the parent's diff or the periodic
+                    // rescan covers it, so it is not an error.
+                    self.add_missing_dir(&from, parent, ctx, &mut stats);
+                }
+                Ok(Resolution::Foreign) => {} // another file system's business
+                Err(()) => stats.unresolved += 1,
+            }
+        }
+
+        // 2. The existing children of the resolved directories, in one pass.
+        let parent_ids: Vec<u32> = resolved.iter().map(|&(_, id)| id).collect();
+        let existing = self.children_of(&parent_ids);
+
+        // 3. Diff each directory against the file system.
+        let none: Vec<u32> = Vec::new();
+        for (path, dir_id) in &resolved {
+            // A mount point's contents belong to another file system (indexed under its
+            // own root, or not at all): never descend from here.
+            if ctx.skip.contains(path) {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(path) else {
+                // The directory vanished between the event and this update (a deletion,
+                // or an unreadable spot): kill it here; the closure takes the descendants.
+                self.kill(&mut dead, *dir_id);
+                stats.removed += 1;
+                continue;
+            };
+            let mut fs_kids: HashMap<Box<[u8]>, bool> = HashMap::new();
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                fs_kids.insert(name.as_bytes().into(), is_dir);
+            }
+            let mut idx_kids: HashMap<Box<[u8]>, u32> = HashMap::new();
+            for &cid in existing.get(dir_id).unwrap_or(&none) {
+                idx_kids.insert(self.name_bytes(cid).into(), cid);
+            }
+            // New children, and children whose type changed (file ↔ directory): the name
+            // is what the index stores, so a same-name replacement needs no action.
+            for (name, fs_is_dir) in &fs_kids {
+                // Excluded children are not indexed. An entry indexed before the exclusion
+                // stays until the rebuild; search hides it either way.
+                if !ctx.excludes.is_empty() && excluded(&path.join(OsStr::from_bytes(name)), ctx.excludes) {
+                    continue;
+                }
+                match idx_kids.get(&name[..]) {
+                    Some(&cid) => {
+                        if self.entries[cid as usize].is_dir != *fs_is_dir {
+                            self.kill(&mut dead, cid);
+                            stats.removed += 1;
+                            self.add_child(path, *dir_id, &name[..], *fs_is_dir, ctx, &mut stats);
+                        }
+                    }
+                    None => self.add_child(path, *dir_id, &name[..], *fs_is_dir, ctx, &mut stats),
+                }
+            }
+            // Children the file system no longer has.
+            let to_kill: Vec<u32> = idx_kids
+                .iter()
+                .filter(|(name, _)| !fs_kids.contains_key(&name[..]))
+                .map(|(_, &cid)| cid)
+                .collect();
+            for cid in to_kill {
+                self.kill(&mut dead, cid);
+                stats.removed += 1;
+            }
+        }
+
+        // 4. Killed directories take their descendants with them. A real deletion reports
+        //    every child, so this usually finds nothing; the round cap keeps a pathological
+        //    case cheap, and a full rescan is the backstop either way.
+        let mut rounds = 0;
+        while !dead.is_empty() {
+            let frontier: Vec<u32> = dead.iter().copied().collect();
+            let kids = self.children_of(&frontier);
+            let newly: Vec<u32> = kids
+                .values()
+                .flatten()
+                .copied()
+                .filter(|&id| self.entries[id as usize].parent != NO_PARENT)
+                .collect();
+            if newly.is_empty() {
+                break;
+            }
+            if rounds >= 4 || newly.len() > 50_000 {
+                stats.fallback = true;
+                break;
+            }
+            for &id in &newly {
+                self.kill(&mut dead, id);
+                stats.removed += 1;
+            }
+            rounds += 1;
+        }
+
+        // 5. Keep `order` consistent: drop the dead, splice in the new entries.
+        let mut new_live: Vec<u32> = (start..self.entries.len() as u32)
+            .filter(|&id| self.entries[id as usize].parent != NO_PARENT)
+            .collect();
+        if dead.is_empty() && new_live.is_empty() {
+            return stats;
+        }
+        // Split the borrows: `cmp` reads entries+lower, order maintenance takes `order`.
+        let entries = &self.entries;
+        let lower = &self.lower;
+        let lb = |id: u32| -> &[u8] {
+            let e = &entries[id as usize];
+            &lower[e.lower as usize..e.lower as usize + e.lower_len as usize]
+        };
+        let cmp = |a: u32, b: u32| lb(a).cmp(lb(b)).then(a.cmp(&b));
+        if dead.is_empty() && new_live.len() <= 16 {
+            // Few additions: insert each at its sorted position (a handful of memmoves).
+            new_live.par_sort_unstable_by(|&a, &b| cmp(a, b));
+            let mut order = std::mem::take(&mut self.order);
+            for &id in &new_live {
+                let at = order.binary_search_by(|&o| cmp(o, id)).unwrap_or_else(|e| e);
+                order.insert(at, id);
+            }
+            self.order = order;
+            return stats;
+        }
+        // One merge pass: old order minus dead, spliced with the sorted new ids.
+        new_live.par_sort_unstable_by(|&a, &b| cmp(a, b));
+        let mut out: Vec<u32> = Vec::with_capacity(self.order.len() + new_live.len());
+        let (mut oi, mut ni) = (0, 0);
+        while oi < self.order.len() && ni < new_live.len() {
+            if cmp(self.order[oi], new_live[ni]) != std::cmp::Ordering::Greater {
+                let o = self.order[oi];
+                if !dead.contains(&o) {
+                    out.push(o);
+                }
+                oi += 1;
+            } else {
+                out.push(new_live[ni]);
+                ni += 1;
+            }
+        }
+        for &o in &self.order[oi..] {
+            if !dead.contains(&o) {
+                out.push(o);
+            }
+        }
+        out.extend_from_slice(&new_live[ni..]);
+        self.order = out;
+        stats
     }
 
     /// Writes the index to `path` (via a temp file + rename, so a crash never leaves half a file).
@@ -221,7 +616,23 @@ impl Index {
         if !ok {
             return Err(bad());
         }
-        Ok(Index { entries, names, lower, order })
+        // Roots are needed for incremental updates; dead entries from a previous session
+        // (re-parented to NO_PARENT before the save) load as inert pseudo-roots — their
+        // names are plain components, never absolute paths, so they can never match.
+        let roots = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.parent == NO_PARENT)
+            .map(|(i, _)| i as u32)
+            .collect();
+        Ok(Index {
+            entries,
+            names,
+            lower,
+            order,
+            dirs: None,
+            roots,
+        })
     }
 
     fn finish(mut self) -> Self {
@@ -305,6 +716,44 @@ fn excluded(path: &Path, excludes: &[PathBuf]) -> bool {
     excludes.iter().any(|e| path.starts_with(e))
 }
 
+/// Hash of a name for the directory map (see [`Index::dirs`]). The std default hasher;
+/// collisions are possible and handled by verifying the raw bytes on lookup.
+fn dir_key(parent: u32, name: &[u8]) -> (u32, u64) {
+    let mut h = std::hash::DefaultHasher::new();
+    name.hash(&mut h);
+    (parent, h.finish())
+}
+
+/// What [`Index::resolve`] found for a reported path.
+enum Resolution {
+    /// The directory is in the index, as this entry.
+    Found(u32),
+    /// Not in the index: create the directory at this file-system path under this entry.
+    New(u32, PathBuf),
+    /// The path lies inside a mount point that is not an indexed root — another file
+    /// system's business; nothing to do here.
+    Foreign,
+}
+
+/// Context for [`Index::update_dirs`]: the same rules a fresh scan applies.
+pub struct UpdateCtx<'a> {
+    /// Excluded paths (prefix match): reported paths under them are skipped, and new
+    /// entries under them are not added.
+    pub excludes: &'a [PathBuf],
+    /// Mount points: walks never cross into another mount, exactly like a fresh scan.
+    pub skip: &'a HashSet<PathBuf>,
+}
+
+/// What one incremental update did. `fallback` (or a high `unresolved`) tells the caller
+/// the index may still be stale in ways it could not repair — a full rescan should follow.
+#[derive(Default, Debug)]
+pub struct UpdateStats {
+    pub added: usize,
+    pub removed: usize,
+    pub unresolved: usize,
+    pub fallback: bool,
+}
+
 fn walk<'s>(
     s: &rayon::Scope<'s>,
     idx: &'s Mutex<Index>,
@@ -346,7 +795,7 @@ fn walk<'s>(
 }
 
 pub fn scan_roots(roots: &[PathBuf], skip: &HashSet<PathBuf>, excludes: &[PathBuf]) -> Index {
-    let idx = Mutex::new(Index::default());
+    let idx = Mutex::new(Index::new());
     rayon::scope(|s| {
         for root in roots {
             if excluded(root, excludes) {
@@ -419,22 +868,22 @@ mod tests {
         // Alpha, Beta, Report Final.TXT, notes.md, mnt (not descended).
         assert_eq!(idx.len(), 5);
 
-        let r = idx.search("report", false, false, &[]);
+        let r = idx.search("report", false, false, false, &[]);
         assert_eq!(r.len(), 1);
         assert_eq!(idx.path(r[0]), base.join("Alpha/Beta/Report Final.TXT"));
         assert_eq!(idx.dir_path(r[0]), base.join("Alpha/Beta"));
         assert_eq!(idx.name(r[0]), "Report Final.TXT");
         assert!(!idx.is_dir(r[0]));
 
-        assert_eq!(idx.search("FINAL rep", false, false, &[]).len(), 1);
-        assert_eq!(idx.search("final notes", false, false, &[]).len(), 0);
-        assert_eq!(idx.search("alpha/ .md", false, false, &[]).len(), 1);
-        assert_eq!(idx.search("beta/", false, false, &[]).len(), 1);
-        assert!(idx.search("hidden", false, false, &[]).is_empty());
-        assert_eq!(idx.search("Report", true, false, &[]).len(), 1);
-        assert_eq!(idx.search("report", true, false, &[]).len(), 0);
-        assert_eq!(idx.search("alpha", false, true, &[]).len(), 4); // Alpha, Beta, Report, notes.md
-        assert_eq!(idx.search("alpha", false, false, &[]).len(), 1);
+        assert_eq!(idx.search("FINAL rep", false, false, false, &[]).len(), 1);
+        assert_eq!(idx.search("final notes", false, false, false, &[]).len(), 0);
+        assert_eq!(idx.search("alpha/ .md", false, false, false, &[]).len(), 1);
+        assert_eq!(idx.search("beta/", false, false, false, &[]).len(), 1);
+        assert!(idx.search("hidden", false, false, false, &[]).is_empty());
+        assert_eq!(idx.search("Report", true, false, false, &[]).len(), 1);
+        assert_eq!(idx.search("report", true, false, false, &[]).len(), 0);
+        assert_eq!(idx.search("alpha", false, true, false, &[]).len(), 4); // Alpha, Beta, Report, notes.md
+        assert_eq!(idx.search("alpha", false, false, false, &[]).len(), 1);
 
         // A name in a legacy encoding (Latin-1 "café") is shown and found as "café", and
         // its path keeps the original bytes.
@@ -442,19 +891,19 @@ mod tests {
         let raw = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
         std::fs::write(base.join("Alpha").join(raw), "x").unwrap();
         let idx = scan_roots(&[base.clone()], &skip, &[]);
-        let c = idx.search("CAFÉ", false, false, &[]);
+        let c = idx.search("CAFÉ", false, false, false, &[]);
         assert_eq!(c.len(), 1);
         assert_eq!(idx.name(c[0]), "café.txt");
         assert_eq!(idx.path(c[0]), base.join("Alpha").join(raw));
 
         // Results are sorted by name.
-        let all: Vec<String> = idx.search("", false, false, &[]).iter().map(|&i| idx.name(i)).collect();
+        let all: Vec<String> = idx.search("", false, false, false, &[]).iter().map(|&i| idx.name(i)).collect();
         assert_eq!(all, ["Alpha", "Beta", "café.txt", "mnt", "notes.md", "Report Final.TXT"]);
 
         let file = base.join("index.bin");
         idx.save(&file).unwrap();
         let loaded = Index::load(&file).unwrap();
-        assert_eq!(loaded.search("report", false, false, &[]).iter().map(|&i| loaded.path(i)).collect::<Vec<_>>(), [base.join("Alpha/Beta/Report Final.TXT")]);
+        assert_eq!(loaded.search("report", false, false, false, &[]).iter().map(|&i| loaded.path(i)).collect::<Vec<_>>(), [base.join("Alpha/Beta/Report Final.TXT")]);
         assert_eq!(loaded.len(), idx.len());
         let data = std::fs::read(&file).unwrap();
         std::fs::write(&file, &data[..data.len() - 3]).unwrap();
@@ -478,14 +927,14 @@ mod tests {
         let idx = scan_roots(&[base.clone()], &HashSet::new(), &[base.join("drop")]);
         // keep, deep, a.txt (the root itself is not counted).
         assert_eq!(idx.len(), 3);
-        assert!(idx.search("b.txt", false, false, &[]).is_empty());
-        assert!(idx.search("c.txt", false, false, &[]).is_empty());
-        assert_eq!(idx.search("a.txt", false, false, &[]).len(), 1);
+        assert!(idx.search("b.txt", false, false, false, &[]).is_empty());
+        assert!(idx.search("c.txt", false, false, false, &[]).is_empty());
+        assert_eq!(idx.search("a.txt", false, false, false, &[]).len(), 1);
 
         // A single file can be excluded too.
         let idx = scan_roots(&[base.clone()], &HashSet::new(), &[base.join("keep/a.txt")]);
         assert_eq!(idx.len(), 6);
-        assert!(idx.search("a.txt", false, false, &[]).is_empty());
+        assert!(idx.search("a.txt", false, false, false, &[]).is_empty());
 
         // Excluding a root skips it entirely.
         let idx = scan_roots(&[base.clone()], &HashSet::new(), &[base.clone()]);
@@ -511,7 +960,7 @@ mod tests {
         let idx = scan_roots(&[base.clone()], &HashSet::new(), &[]);
         let excl = [base.join("drop")];
         let found = |q: &str| -> Vec<String> {
-            let mut v: Vec<String> = idx.search(q, false, false, &excl).iter().map(|&i| idx.name(i)).collect();
+            let mut v: Vec<String> = idx.search(q, false, false, false, &excl).iter().map(|&i| idx.name(i)).collect();
             v.sort();
             v
         };
@@ -524,9 +973,9 @@ mod tests {
         // Neighbours are unaffected.
         assert_eq!(found("txt"), ["a.txt", "d.txt"]);
         // A single file can be excluded like a folder.
-        assert!(idx.search("a.txt", false, false, &[base.join("keep/a.txt")]).is_empty());
+        assert!(idx.search("a.txt", false, false, false, &[base.join("keep/a.txt")]).is_empty());
         // Path terms are filtered too.
-        assert!(idx.search(&format!("{}/drop/b.txt", base.display()), false, true, &excl).is_empty());
+        assert!(idx.search(&format!("{}/drop/b.txt", base.display()), false, true, false, &excl).is_empty());
 
         // The empty query is filtered the same way …
         let names = |ids: &[u32]| -> Vec<String> {
@@ -534,17 +983,17 @@ mod tests {
             v.sort();
             v
         };
-        let via_filter = names(&idx.search("", false, false, &excl));
+        let via_filter = names(&idx.search("", false, false, false, &excl));
         assert_eq!(via_filter, ["a.txt", "d.txt", "deep", "dropx", "keep"]);
         // … and hides exactly what a scan with the exclusion would leave out.
         let scanned = scan_roots(&[base.clone()], &HashSet::new(), &excl);
-        let via_scan: Vec<String> = scanned.search("", false, false, &[]).iter().map(|&i| scanned.name(i)).collect();
+        let via_scan: Vec<String> = scanned.search("", false, false, false, &[]).iter().map(|&i| scanned.name(i)).collect();
         let mut via_scan = via_scan;
         via_scan.sort();
         assert_eq!(via_filter, via_scan);
 
         // Excluding the root hides everything.
-        assert!(idx.search("", false, false, &[base.clone()]).is_empty());
+        assert!(idx.search("", false, false, false, &[base.clone()]).is_empty());
 
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -564,7 +1013,7 @@ mod tests {
         assert_eq!(idx.len(), 7);
 
         let names = |q: &str| -> Vec<String> {
-            idx.search(q, false, false, &[]).iter().map(|&i| idx.name(i)).collect()
+            idx.search(q, false, false, false, &[]).iter().map(|&i| idx.name(i)).collect()
         };
 
         // A path term narrows to a folder and its subfolders (the Everything example).
@@ -588,7 +1037,279 @@ mod tests {
         assert_eq!(names("?otes.md"), ["notes.md"]); // wildcards match the whole name
 
         // Match Path still sends plain terms against the full path.
-        assert_eq!(idx.search("gamma data", false, true, &[]).len(), 1); // only data.csv is under Gamma
+        assert_eq!(idx.search("gamma data", false, true, false, &[]).len(), 1); // only data.csv is under Gamma
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // Incremental updates
+    // -----------------------------------------------------------------------
+
+    fn all_paths(idx: &Index) -> Vec<PathBuf> {
+        idx.search("", false, false, false, &[])
+            .iter()
+            .map(|&i| idx.path(i))
+            .collect()
+    }
+
+    #[test]
+    fn incremental_matches_fresh_scan() {
+        // The golden rule: after updating the reported directories, the index must be
+        // exactly what a fresh scan of the same tree produces — same entries, same order.
+        let base = std::env::temp_dir().join(format!("evl-incr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Alpha/beta/gamma")).unwrap();
+        std::fs::write(base.join("Alpha/beta/gamma/file.md"), "x").unwrap();
+        std::fs::write(base.join("Alpha/top.md"), "x").unwrap();
+        let skip = HashSet::new();
+        let mut idx = scan_roots(&[base.clone()], &skip, &[]);
+        let ctx = UpdateCtx { excludes: &[], skip: &skip };
+
+        // Create a file and a whole new subtree; rename within and across directories;
+        // delete a file and a subtree.
+        std::fs::write(base.join("Alpha/new.txt"), "x").unwrap();
+        std::fs::create_dir_all(base.join("Alpha/beta/gamma/delta/epsilon")).unwrap();
+        std::fs::write(base.join("Alpha/beta/gamma/delta/epsilon/x.txt"), "x").unwrap();
+        std::fs::rename(base.join("Alpha/top.md"), base.join("Alpha/renamed.md")).unwrap();
+        std::fs::rename(base.join("Alpha/new.txt"), base.join("Alpha/beta/moved.txt")).unwrap();
+        std::fs::remove_file(base.join("Alpha/beta/gamma/file.md")).unwrap();
+        std::fs::remove_dir_all(base.join("Alpha/beta/gamma/delta")).unwrap();
+
+        let s = idx.update_dirs(
+            &[base.join("Alpha"), base.join("Alpha/beta"), base.join("Alpha/beta/gamma")],
+            &ctx,
+        );
+        assert_eq!(s.unresolved, 0, "{s:?}");
+        assert!(!s.fallback);
+
+        let fresh = scan_roots(&[base.clone()], &skip, &[]);
+        assert_eq!(all_paths(&idx), all_paths(&fresh));
+        assert_eq!(idx.len(), fresh.len());
+        // The survivors are findable, the dead are gone.
+        assert_eq!(idx.search("moved.txt", false, false, false, &[]).len(), 1);
+        assert_eq!(idx.search("renamed.md", false, false, false, &[]).len(), 1);
+        assert!(idx.search("file.md", false, false, false, &[]).is_empty());
+        assert!(idx.search("delta", false, false, false, &[]).is_empty());
+        assert!(idx.search("x.txt", false, false, false, &[]).is_empty());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn incremental_create_and_delete() {
+        let base = std::env::temp_dir().join(format!("evl-incr2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+        let skip = HashSet::new();
+        let mut idx = scan_roots(&[base.clone()], &skip, &[]);
+        let ctx = UpdateCtx { excludes: &[], skip: &skip };
+        assert_eq!(idx.len(), 2); // sub, a.txt
+
+        std::fs::write(base.join("sub/c.txt"), "x").unwrap();
+        idx.update_dirs(&[base.join("sub")], &ctx);
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.search("c.txt", false, false, false, &[]).len(), 1);
+
+        std::fs::remove_file(base.join("a.txt")).unwrap();
+        idx.update_dirs(&[base.clone()], &ctx);
+        assert_eq!(idx.len(), 2);
+        assert!(idx.search("a.txt", false, false, false, &[]).is_empty());
+
+        // A re-created name comes back.
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+        idx.update_dirs(&[base.clone()], &ctx);
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.search("a.txt", false, false, false, &[]).len(), 1);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn incremental_type_change() {
+        let base = std::env::temp_dir().join(format!("evl-incr3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("thing"), "x").unwrap();
+        let skip = HashSet::new();
+        let mut idx = scan_roots(&[base.clone()], &skip, &[]);
+        let ctx = UpdateCtx { excludes: &[], skip: &skip };
+
+        // File becomes a directory with contents.
+        std::fs::remove_file(base.join("thing")).unwrap();
+        std::fs::create_dir(base.join("thing")).unwrap();
+        std::fs::write(base.join("thing/inner.txt"), "x").unwrap();
+        idx.update_dirs(&[base.clone()], &ctx);
+        let id = idx.search("thing", false, false, false, &[])[0];
+        assert!(idx.is_dir(id));
+        assert_eq!(idx.search("inner.txt", false, false, false, &[]).len(), 1);
+
+        // Directory becomes a file again; its old contents are gone.
+        std::fs::remove_dir_all(base.join("thing")).unwrap();
+        std::fs::write(base.join("thing"), "x").unwrap();
+        idx.update_dirs(&[base.clone()], &ctx);
+        let id = idx.search("thing", false, false, false, &[])[0];
+        assert!(!idx.is_dir(id));
+        assert!(idx.search("inner.txt", false, false, false, &[]).is_empty());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn incremental_excludes() {
+        let base = std::env::temp_dir().join(format!("evl-incr4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("keep")).unwrap();
+        std::fs::create_dir_all(base.join("drop")).unwrap();
+        let skip = HashSet::new();
+        let excl = [base.join("drop")];
+        let mut idx = scan_roots(&[base.clone()], &skip, &excl);
+        let ctx = UpdateCtx { excludes: &excl, skip: &skip };
+        // The excluded folder is not indexed at all.
+        assert!(idx.search("drop", false, false, false, &[]).is_empty());
+
+        // Changes under the excluded folder are ignored; changes under keep are applied.
+        std::fs::write(base.join("drop/x.txt"), "x").unwrap();
+        std::fs::create_dir_all(base.join("drop/deep")).unwrap();
+        std::fs::write(base.join("keep/y.txt"), "x").unwrap();
+        idx.update_dirs(
+            &[base.clone(), base.join("drop"), base.join("drop/deep"), base.join("keep")],
+            &ctx,
+        );
+        assert!(idx.search("x.txt", false, false, false, &[]).is_empty());
+        assert!(idx.search("deep", false, false, false, &[]).is_empty());
+        assert_eq!(idx.search("y.txt", false, false, false, &[]).len(), 1);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn incremental_mount_skip() {
+        // A mount point gets its entry but is never descended into — the incremental
+        // update must respect mount boundaries exactly like a fresh walk.
+        let base = std::env::temp_dir().join(format!("evl-incr5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("mnt")).unwrap();
+        let skip: HashSet<PathBuf> = [base.join("mnt")].into();
+        let mut idx = scan_roots(&[base.clone()], &skip, &[]);
+        let ctx = UpdateCtx { excludes: &[], skip: &skip };
+
+        std::fs::create_dir_all(base.join("mnt/inner")).unwrap();
+        std::fs::write(base.join("mnt/inner/deep.txt"), "x").unwrap();
+        // The mount point itself is reported (something changed below it), and so is its
+        // parent; neither may pull the mounted contents into this root.
+        idx.update_dirs(&[base.clone(), base.join("mnt"), base.join("mnt/inner")], &ctx);
+        assert_eq!(idx.search("mnt", false, false, false, &[]).len(), 1);
+        assert!(idx.search("deep.txt", false, false, false, &[]).is_empty());
+        assert!(idx.search("inner", false, false, false, &[]).is_empty());
+
+        // A file created directly in the parent still shows up.
+        std::fs::write(base.join("top.txt"), "x").unwrap();
+        idx.update_dirs(&[base.clone()], &ctx);
+        assert_eq!(idx.search("top.txt", false, false, false, &[]).len(), 1);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn incremental_nonutf8_names() {
+        let base = std::env::temp_dir().join(format!("evl-incr6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Alpha")).unwrap();
+        let skip = HashSet::new();
+        let mut idx = scan_roots(&[base.clone()], &skip, &[]);
+        let ctx = UpdateCtx { excludes: &[], skip: &skip };
+
+        // A legacy-encoded name (Latin-1 "café") created after the scan.
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        std::fs::write(base.join("Alpha").join(raw), "x").unwrap();
+        idx.update_dirs(&[base.join("Alpha")], &ctx);
+        let found = idx.search("CAFÉ", false, false, false, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(idx.path(found[0]), base.join("Alpha").join(raw));
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn incremental_after_load_builds_lazy_map() {
+        // A loaded index has no directory map; the first update must build it and then
+        // resolve paths through it.
+        let base = std::env::temp_dir().join(format!("evl-incr7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Alpha/beta")).unwrap();
+        std::fs::write(base.join("Alpha/beta/old.txt"), "x").unwrap();
+        let skip = HashSet::new();
+        let idx = scan_roots(&[base.clone()], &skip, &[]);
+        let file = base.join("index.bin");
+        idx.save(&file).unwrap();
+        let mut idx = Index::load(&file).unwrap();
+        let ctx = UpdateCtx { excludes: &[], skip: &skip };
+
+        std::fs::write(base.join("Alpha/beta/new.txt"), "x").unwrap();
+        std::fs::remove_file(base.join("Alpha/beta/old.txt")).unwrap();
+        let s = idx.update_dirs(&[base.join("Alpha/beta")], &ctx);
+        assert_eq!(s.unresolved, 0, "{s:?}");
+        assert_eq!(idx.search("new.txt", false, false, false, &[]).len(), 1);
+        assert!(idx.search("old.txt", false, false, false, &[]).is_empty());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn incremental_bulk_and_deep_delete() {
+        let base = std::env::temp_dir().join(format!("evl-incr8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("d")).unwrap();
+        let skip = HashSet::new();
+        let mut idx = scan_roots(&[base.clone()], &skip, &[]);
+        let ctx = UpdateCtx { excludes: &[], skip: &skip };
+
+        // More additions than the fast insert path handles: the merge path must keep
+        // `order` sorted and complete.
+        for i in 0..40 {
+            std::fs::write(base.join(format!("d/f{i:03}.txt")), "x").unwrap();
+        }
+        let s = idx.update_dirs(&[base.join("d")], &ctx);
+        assert_eq!(s.added, 40, "{s:?}");
+        let names: Vec<String> = idx
+            .search("", false, false, false, &[])
+            .iter()
+            .map(|&i| idx.name(i))
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        assert_eq!(names, sorted);
+
+        // A deep subtree deleted as a unit: the closure must take every descendant.
+        std::fs::create_dir_all(base.join("deep/a/b/c/d/e")).unwrap();
+        std::fs::write(base.join("deep/a/b/c/d/e/f.txt"), "x").unwrap();
+        idx.update_dirs(&[base.clone()], &ctx);
+        assert_eq!(idx.search("f.txt", false, false, false, &[]).len(), 1);
+        // Report every ancestor, like a real `rm -rf` burst does (each deleted directory
+        // surfaces as some event's parent).
+        std::fs::remove_dir_all(base.join("deep/a")).unwrap();
+        let s = idx.update_dirs(
+            &[
+                base.clone(),
+                base.join("deep"),
+                base.join("deep/a"),
+                base.join("deep/a/b"),
+                base.join("deep/a/b/c"),
+                base.join("deep/a/b/c/d"),
+                base.join("deep/a/b/c/d/e"),
+            ],
+            &ctx,
+        );
+        assert!(!s.fallback, "{s:?}");
+        assert!(idx.search("f.txt", false, false, false, &[]).is_empty());
+        assert!(idx.search("a", false, false, false, &[]).is_empty());
+        // The emptied parent stays — it is still on disk.
+        assert_eq!(idx.search("deep", false, false, false, &[]).len(), 1);
+        // The fresh siblings are untouched.
+        assert_eq!(idx.search("f000.txt", false, false, false, &[]).len(), 1);
 
         std::fs::remove_dir_all(&base).unwrap();
     }
