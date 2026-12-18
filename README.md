@@ -93,6 +93,8 @@ gnome-extensions enable ubuntu-appindicators@ubuntu.com
 | `music/ flac`               | A term with `/` is matched against the full path  |
 | `parent:Music/ flac`        | Only under folders whose path contains `Music/`   |
 | `ext:mp3\|ogg`              | Only `.mp3` and `.ogg` files                      |
+| `size:>10mb`                | Only files larger than 10mb (also `<1gb`, `1gb..2gb`, exact `100b`; 1024-based) |
+| `dm:today`                  | Modified today (also `this-week`, `>2024-01-01`, `2024-01-01..2024-06-30`) |
 | `-draft`                    | Exclude names containing `draft`                  |
 | `*.rs`, `?ook`              | `*` any text, `?` one character (whole name)      |
 | Up / Down / PgUp / PgDn     | Move the selection                                |
@@ -100,7 +102,7 @@ gnome-extensions enable ubuntu-appindicators@ubuntu.com
 | Ctrl+Enter or double-click path | Open the containing folder with the item selected |
 | Right-click a row           | Its context menu (Open, Open Containing Folder, Copy Name, Copy Full Path, Exclude Folder) |
 | Ctrl+Shift+C                | Copy the full path                                |
-| Ctrl+I / Ctrl+U             | Toggle Match Case / Match Path                    |
+| Ctrl+I / Ctrl+U / Ctrl+W    | Toggle Match Case / Match Path / Match Whole Word |
 | Esc or ✕                    | Hide the window (Anything stays in the tray)      |
 | F5                          | Rescan now                                        |
 | Ctrl+Q                      | Quit (also in the tray menu)                      |
@@ -116,7 +118,7 @@ bind that command to a key in any desktop that has no GlobalShortcuts portal.
 Chosen from the menus and saved in `~/.config/anything/settings`:
 
 - **View → System / Light / Dark Theme.** System follows the desktop's dark-style setting.
-- **Search → Match Case, Match Path.**
+- **Search → Match Case, Match Path, Match Whole Word.** Match Whole Word keeps `cat` from matching `concatenate`.
 - **Tools → Global Shortcut…**: press the new key combination. It needs Ctrl, Alt or Super,
   or a function key alone. On GNOME the change takes effect at once. On other desktops,
   change it in the desktop's keyboard settings.
@@ -182,8 +184,8 @@ File icons come from your desktop icon theme, chosen by file extension.
 
 - Without a token (e.g. the plain `anything` command run from a terminal), GNOME
   Wayland may only flash "Anything is ready" instead of raising the window.
-- Sorting by Size or Date Modified reads every result from disk, so it is only done for up
-  to 100,000 results; type more to narrow them down.
+- Sorting by Size or Date Modified, and the `size:`/`dm:` filters, read every result from
+  disk, so they only run for up to 100,000 results; type more to narrow them down.
 - File names that are not valid UTF-8 are shown as if they were Latin-1 (the usual legacy
   encoding on old FAT and NTFS drives); names in other legacy encodings look garbled, but
   open and copy correctly.

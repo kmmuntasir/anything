@@ -76,6 +76,7 @@ enum Action {
     Refresh,
     MatchCase,
     MatchPath,
+    MatchWord,
     GlobalShortcut,
     StartWithSystem,
     Settings,
@@ -112,6 +113,7 @@ const MENUS: &[(&str, &[Item])] = &[
     ("Search", &[
         Some(("Match Case", "Ctrl+I", Action::MatchCase)),
         Some(("Match Path", "Ctrl+U", Action::MatchPath)),
+        Some(("Match Whole Word", "Ctrl+W", Action::MatchWord)),
     ]),
     ("Tools", &[
         Some(("Global Shortcut…", "", Action::GlobalShortcut)),
@@ -132,9 +134,12 @@ const SYNTAX: &str = "Type part of a file or folder name; results update as you 
     parent:Music/ flac  only under folders whose path contains Music/\n\
     ext:mp3|ogg         only .mp3 and .ogg files\n\
     -draft              exclude names containing draft\n\
-    *.rs   ?ook         * matches any text, ? one character (whole name)\n\n\
+    *.rs   ?ook         * matches any text, ? one character (whole name)\n\
+    size:>10mb          larger than 10mb (also <1gb, 1gb..2gb, 100b exact; 1024-based)\n\
+    dm:today            modified today (also this-week, >2024-01-01, 2024-01-01..2024-06-30)\n\n\
     Search > Match Case (Ctrl+I) makes matching case-sensitive.\n\
-    Search > Match Path (Ctrl+U) matches every term against the full path.";
+    Search > Match Path (Ctrl+U) matches every term against the full path.\n\
+    Search > Match Whole Word (Ctrl+W) matches whole words only.";
 
 /// The right-click menu of a result row, plus the dynamic "Exclude Folder" item.
 const CONTEXT_ITEMS: &[Item] = &[
@@ -235,8 +240,14 @@ impl SearchView {
         self.search_task = Some(cx.spawn(async move |this, cx| {
             let (results, note) = cx
                 .background_spawn(async move {
-                    let mut results = index.search(&query, s.match_case, s.match_path, &s.excludes);
-                    let note = sort_results(&index, &mut results, s.sort);
+                    let q = crate::query::Query::parse(&query, s.match_case, s.match_path, s.match_word);
+                    let mut results = index.search(&query, s.match_case, s.match_path, s.match_word, &s.excludes);
+                    // size:/dm: filters read each candidate's metadata; the name pass has
+                    // already narrowed the list down to them.
+                    let mut note = filter_meta(&index, &q, &mut results);
+                    if let Some(n) = sort_results(&index, &mut results, s.sort) {
+                        note = Some(n);
+                    }
                     (results, note)
                 })
                 .await;
@@ -716,6 +727,7 @@ impl SearchView {
             Action::SetTheme(t) => Some(s.theme == t),
             Action::MatchCase => Some(s.match_case),
             Action::MatchPath => Some(s.match_path),
+            Action::MatchWord => Some(s.match_word),
             Action::StartWithSystem => Some(crate::autostart::enabled()),
             _ => None,
         }
@@ -751,6 +763,10 @@ impl SearchView {
             }
             Action::MatchPath => {
                 self.update_settings(|s| s.match_path = !s.match_path);
+                self.search(cx);
+            }
+            Action::MatchWord => {
+                self.update_settings(|s| s.match_word = !s.match_word);
                 self.search(cx);
             }
             Action::GlobalShortcut => self.set_dialog(Some(Dialog::Shortcut), window, cx),
@@ -850,6 +866,7 @@ impl SearchView {
             "f5" => Some(Action::Refresh),
             "i" if m.control => Some(Action::MatchCase),
             "u" if m.control => Some(Action::MatchPath),
+            "w" if m.control => Some(Action::MatchWord),
             _ => None,
         };
         if let Some(action) = action {
@@ -1490,6 +1507,29 @@ fn step_item(items: &[Item], from: Option<usize>, delta: isize) -> Option<usize>
             return Some(i as usize);
         }
     }
+}
+
+/// Applies `size:`/`dm:` filters to search results, reading each candidate's metadata
+/// (the name pass already narrowed the list). Returns a status-bar note when there were
+/// too many candidates to stat, mirroring [`sort_results`].
+fn filter_meta(index: &Index, q: &crate::query::Query, ids: &mut Vec<u32>) -> Option<String> {
+    if !q.needs_stats() {
+        return None;
+    }
+    if ids.len() > STAT_SORT_LIMIT {
+        return Some("Too many results to filter by size or date; type more to narrow them".into());
+    }
+    use rayon::prelude::*;
+    let kept: Vec<u32> = std::mem::take(ids)
+        .into_par_iter()
+        .filter(|&id| match std::fs::symlink_metadata(index.path(id)) {
+            Ok(md) => q.matches_meta(md.len(), md.modified().ok()),
+            // The file vanished between the index and now: it cannot match.
+            Err(_) => false,
+        })
+        .collect();
+    *ids = kept;
+    None
 }
 
 /// Sorts search results (they arrive sorted by name, ascending). Returns a note for the status

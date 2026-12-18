@@ -37,6 +37,8 @@ pub struct Settings {
     pub theme: Theme,
     pub match_case: bool,
     pub match_path: bool,
+    /// Match Whole Word: text terms must match at word boundaries.
+    pub match_word: bool,
     /// Keep the index up to date as files change, using the root fanotify helper.
     pub live_updates: bool,
     /// Last window bounds (x, y, width, height in logical pixels), restored on open.
@@ -57,7 +59,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             hotkey: crate::hotkey::DEFAULT.into(),
-            theme: Theme::System, match_case: false, match_path: false, live_updates: true, window: None, columns: COLUMNS, sort: (SortKey::Name, false), excludes: Vec::new(), network: Vec::new() }
+            theme: Theme::System, match_case: false, match_path: false, match_word: false, live_updates: true, window: None, columns: COLUMNS, sort: (SortKey::Name, false), excludes: Vec::new(), network: Vec::new() }
     }
 }
 
@@ -79,6 +81,7 @@ impl Settings {
                 ("theme", "dark") => s.theme = Theme::Dark,
                 ("match_case", v) => s.match_case = v == "true",
                 ("match_path", v) => s.match_path = v == "true",
+                ("match_word", v) => s.match_word = v == "true",
                 ("live_updates", v) => s.live_updates = v == "true",
                 // One `excludes=` line per path; repeated lines accumulate.
                 ("excludes", v) => {
@@ -134,10 +137,11 @@ impl Settings {
             .map(|(url, mount)| format!("network={url}|{mount}\n"))
             .collect();
         format!(
-            "hotkey={}\ntheme={theme}\nmatch_case={}\nmatch_path={}\nlive_updates={}\ncolumns={c0},{c1},{c2}\nsort={},{}\n{window}{excludes}{network}",
+            "hotkey={}\ntheme={theme}\nmatch_case={}\nmatch_path={}\nmatch_word={}\nlive_updates={}\ncolumns={c0},{c1},{c2}\nsort={},{}\n{window}{excludes}{network}",
             self.hotkey,
             self.match_case,
             self.match_path,
+            self.match_word,
             self.live_updates,
             key.id(),
             if desc { "desc" } else { "asc" }
@@ -176,6 +180,7 @@ mod tests {
             theme: Theme::Dark,
             match_case: true,
             match_path: false,
+            match_word: true,
             live_updates: false,
             window: Some([10., -20.5, 1000., 620.]),
             columns: [200., 300.5, 80.],
