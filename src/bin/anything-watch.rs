@@ -123,9 +123,13 @@ fn main() {
 
     let (roots, _) = mounts();
     let mut marked = Vec::new();
+    // Roots that failed to mark, warned about once. Retrying stays silent so a mount
+    // that later becomes watchable (e.g. an autofs trigger) is still picked up.
+    let mut warned = HashSet::new();
     let mut mount_fds: Vec<MountFd> = Vec::new();
     let mut fid_mode = false;
-    let mut n = mark_mounts(fd, &roots, &mut marked, false).len();
+    // Probe with a non-FID group first; verbose=false so expected failures stay quiet.
+    let mut n = mark_mounts(fd, &roots, &mut marked, &mut warned, false).len();
     if n == 0 {
         // Name-change events on a filesystem mark need file handles: modern kernels reject
         // the mark with EINVAL unless the group was opened with FAN_REPORT_FID. Reopen and retry.
@@ -139,7 +143,7 @@ fn main() {
             }
         };
         fid_mode = true;
-        n = mark_mounts(fd, &roots, &mut marked, true).len();
+        n = mark_mounts(fd, &roots, &mut marked, &mut warned, true).len();
         // Keep an open fd + fsid per marked root so event handles can be resolved
         // with open_by_handle_at (see module docs).
         if fid_mode {
@@ -208,7 +212,7 @@ fn main() {
             last_refresh = Instant::now();
             let (current, _) = mounts();
             let before = marked.len();
-            mark_mounts(fd, &current, &mut marked, true);
+            mark_mounts(fd, &current, &mut marked, &mut warned, true);
             if fid_mode {
                 for root in &marked[before..] {
                     if let Some(m) = open_mount_fd(root) {
@@ -245,6 +249,7 @@ fn mark_mounts(
     fd: libc::c_int,
     roots: &[PathBuf],
     marked: &mut Vec<PathBuf>,
+    warned: &mut HashSet<PathBuf>,
     verbose: bool,
 ) -> Vec<PathBuf> {
     let mut newly = Vec::new();
@@ -268,12 +273,13 @@ fn mark_mounts(
         if rc == 0 {
             marked.push(root.clone());
             newly.push(root.clone());
-        } else if verbose {
+        } else if verbose && !warned.contains(root) {
             eprintln!(
                 "cannot watch {}: {}",
                 root.display(),
                 std::io::Error::last_os_error()
             );
+            warned.insert(root.clone());
         }
     }
     newly
