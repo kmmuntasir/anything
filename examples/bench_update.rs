@@ -39,4 +39,18 @@ fn main() {
     let t = Instant::now();
     let s = idx.update_dirs(&burst, &ctx);
     println!("burst of {} dirs: {:?}  stats={s:?}", burst.len(), t.elapsed(), );
+
+    // Real changes: a new file appears, then goes away (what every live event does).
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    for i in 0..5 {
+        let p = home.join(format!("zz-bench-{i}"));
+        std::fs::write(&p, b"").unwrap();
+        let t = Instant::now();
+        let s = idx.update_dirs(&[home.clone()], &ctx);
+        let add = t.elapsed();
+        std::fs::remove_file(&p).unwrap();
+        let t = Instant::now();
+        let s2 = idx.update_dirs(&[home.clone()], &ctx);
+        println!("add #{i}: {add:?} {s:?} | remove: {:?} {s2:?}", t.elapsed());
+    }
 }

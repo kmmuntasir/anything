@@ -190,6 +190,48 @@ File icons come from your desktop icon theme, chosen by file extension.
   encoding on old FAT and NTFS drives); names in other legacy encodings look garbled, but
   open and copy correctly.
 
+## Work in progress: live updates and the typing freeze
+
+> **Remove this section when the work is finished** (before merging this branch into `main`).
+
+Branch `wip/live-updates-freeze`. Goal: live updates apply only the changed directories
+instead of full rescans, and typing never freezes the window.
+
+Done (tests green, live updates confirmed working in the GUI):
+
+- `anything-watch` rejected every fanotify event: it expected metadata version 1, the kernel
+  sends 3. Every event turned into a full rescan, back to back, which froze the UI. It now
+  uses `libc::FANOTIFY_METADATA_VERSION`.
+- Mount fds were opened `O_PATH`, and `open_by_handle_at` rejects those with `EBADF`, so no
+  directory resolved. They are opened `O_RDONLY` now.
+- Changes that landed during a full scan were lost when the new index was swapped in. They
+  are recorded in `Shared.scan_dirs` and replayed on the new index (`src/app.rs`).
+- `ANYTHING_WATCH_DEBUG=1` logs the helper's batches, each update with how long it held the
+  index lock, and each search with its duration.
+
+Open: typing still freezes for 8–13 s right after launch. Sampling the UI thread showed it
+waiting on a lock (`futex_do_wait`), plus shorter waits on the NTFS (FUSE) drives
+(`request_wait_answer`). `update_dirs` alone takes 3–33 ms on 2.8M entries
+(`cargo run --release --example bench_update`). Main suspect: searches are not cancelled
+when the query changes, so they pile up on the rayon pool. A live update sorts on the same
+pool (`src/index.rs` `update_dirs`) while it holds the index lock, and every render waits
+for that lock. Second fix to make: the size/date column reads files on the UI thread
+(`meta()` in `src/ui.rs`).
+
+To reproduce, run from the repo:
+
+```sh
+mkdir -p .work
+scripts/sample-ui-thread.sh 600 > .work/main-samples.log &
+ANYTHING_WATCH=target/release/anything-watch ANYTHING_WATCH_DEBUG=1 target/release/anything 2>&1 | tee .work/app-run.log
+```
+
+Then type right after launch and compare the `index locked` and `search` times in the log
+with the stalls in `.work/main-samples.log`. The sampler writes one line every ~20 ms: time,
+PID, thread state, kernel wait channel.
+
+Also remove `scripts/sample-ui-thread.sh` with this section. Then: README live-updates section, CHANGELOG, version bump and release (see `AGENTS.md`).
+
 ## Contributing
 
 Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), and

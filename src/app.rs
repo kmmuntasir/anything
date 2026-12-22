@@ -5,6 +5,7 @@ use crate::index::{self, Index, UpdateCtx};
 use crate::settings;
 use crate::watch;
 use async_channel::Sender;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,10 @@ pub struct Shared {
     pub scan_started: Mutex<Option<Instant>>,
     /// Set when a rescan was asked for while one was running; the finishing scan picks it up.
     pub rescan_pending: AtomicBool,
+    /// While a full scan runs: the directories live updates changed meanwhile. The scan
+    /// may have walked them before the change, so they are replayed on its result at the
+    /// swap. None while no scan runs.
+    pub scan_dirs: Mutex<Option<HashSet<PathBuf>>>,
     pub last_scan: Mutex<Option<Instant>>,
     /// The root file-system watcher, while it runs (see [`crate::watch`]).
     pub watcher: Mutex<Option<Arc<watch::Watcher>>>,
@@ -85,6 +90,7 @@ pub fn start_rescan(shared: &Arc<Shared>, tx: &Sender<Msg>) -> bool {
     }
     let scan_id = shared.scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
     *shared.scan_started.lock().unwrap() = Some(Instant::now());
+    *shared.scan_dirs.lock().unwrap() = Some(HashSet::new());
     let (shared, tx) = (shared.clone(), tx.clone());
     let (excludes, net) = {
         let s = shared.settings.lock().unwrap();
@@ -109,10 +115,21 @@ pub fn start_rescan(shared: &Arc<Shared>, tx: &Sender<Msg>) -> bool {
         // Monotonic: a late result from an abandoned scan must not un-done a newer one.
         shared.scan_done.fetch_max(scan_id, Ordering::SeqCst);
         // Only the newest generation's result is applied; an abandoned scan's is dropped.
-        if shared.scan_gen.load(Ordering::SeqCst) == scan_id {
-            *shared.index.lock().unwrap() = Arc::new(idx);
+        // The swap and taking the replay set share the scan_dirs lock, the lock apply_dirs
+        // records under: an update lands either in the set or on the new index.
+        let replay = {
+            let mut q = shared.scan_dirs.lock().unwrap();
+            (shared.scan_gen.load(Ordering::SeqCst) == scan_id).then(|| {
+                *shared.index.lock().unwrap() = Arc::new(idx);
+                q.take().unwrap_or_default()
+            })
+        };
+        if let Some(replay) = replay {
             *shared.last_scan.lock().unwrap() = Some(Instant::now());
             tx.send_blocking(Msg::IndexReady).ok();
+            if !replay.is_empty() {
+                apply_dirs(&shared, &tx, replay.into_iter().collect());
+            }
             // A rescan asked for while this one ran (exclusion change, watcher event)
             // runs now; an abandoned scan leaves the flag for the newest one.
             if shared.rescan_pending.swap(false, Ordering::SeqCst) {
@@ -148,20 +165,40 @@ pub fn apply_dirs(shared: &Arc<Shared>, tx: &Sender<Msg>, dirs: Vec<PathBuf>) {
         // another mount point. Read before touching the index lock — no nesting.
         let excludes = shared.settings.lock().unwrap().excludes.clone();
         let (_, all_mounts) = index::mounts();
+        if let Some(q) = shared.scan_dirs.lock().unwrap().as_mut() {
+            q.extend(dirs.iter().cloned());
+        }
         let deadline = Instant::now() + Duration::from_secs(2);
         let stats = loop {
             let mut guard = shared.index.lock().unwrap();
             let Some(idx) = Arc::get_mut(&mut guard) else {
                 drop(guard);
                 if Instant::now() >= deadline {
+                    if std::env::var_os("ANYTHING_WATCH_DEBUG").is_some() {
+                        eprintln!("apply_dirs: index still busy after 2s; full rescan queued");
+                    }
                     rescan_or_queue(&shared, &tx);
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             };
-            break idx.update_dirs(&dirs, &UpdateCtx { excludes: &excludes, skip: &all_mounts });
+            let held = Instant::now();
+            let stats = idx.update_dirs(&dirs, &UpdateCtx { excludes: &excludes, skip: &all_mounts });
+            break (stats, held.elapsed());
         }; // the index lock is released here
+        let (stats, held) = stats;
+        if std::env::var_os("ANYTHING_WATCH_DEBUG").is_some() {
+            eprintln!(
+                "apply_dirs: {} dir(s) -> +{} -{} ({} unresolved), index locked {:?}{}",
+                dirs.len(),
+                stats.added,
+                stats.removed,
+                stats.unresolved,
+                held,
+                if stats.fallback { " [fallback -> full rescan]" } else { "" }
+            );
+        }
         // Windows re-search against the updated index…
         tx.send_blocking(Msg::IndexReady).ok();
         // …and a full rescan repairs the rest when the update gave up on part of the

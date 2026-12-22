@@ -248,6 +248,7 @@ impl SearchView {
         self.search_task = Some(cx.spawn(async move |this, cx| {
             let (results, note) = cx
                 .background_spawn(async move {
+                    let t = std::time::Instant::now();
                     let q = crate::query::Query::parse(&query, s.match_case, s.match_path, s.match_word);
                     let mut results = index.search(&query, s.match_case, s.match_path, s.match_word, &s.excludes);
                     // size:/dm: filters read each candidate's metadata; the name pass has
@@ -255,6 +256,9 @@ impl SearchView {
                     let mut note = filter_meta(&index, &q, &mut results);
                     if let Some(n) = sort_results(&index, &mut results, s.sort) {
                         note = Some(n);
+                    }
+                    if std::env::var_os("ANYTHING_WATCH_DEBUG").is_some() {
+                        eprintln!("search {query:?}: {} results in {:?}", results.len(), t.elapsed());
                     }
                     (results, note)
                 })

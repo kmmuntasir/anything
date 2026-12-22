@@ -65,7 +65,9 @@ const FULL: &[u8] = b"*\n";
 
 /// `fanotify_event_metadata` is 24 bytes; info records span [metadata_len, event_len).
 const META_LEN: usize = 24;
-const FANOTIFY_VERSION: u8 = 1;
+/// The kernel stamps `fanotify_event_metadata.vers` with this (3). A different value means
+/// the metadata layout may have changed: fail safe (full rescan) rather than misparse.
+const FANOTIFY_VERSION: u8 = libc::FANOTIFY_METADATA_VERSION;
 const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
 /// Info-record types (include/uapi/linux/fanotify.h). Only the DFID family carries a
 /// directory handle; FAN_EVENT_INFO_TYPE_FID (1) is the object's own handle and is
@@ -157,6 +159,18 @@ fn main() {
     if n == 0 {
         eprintln!("could not mark any file system for fanotify; giving up");
         std::process::exit(1);
+    }
+    if debug {
+        eprintln!(
+            "anything-watch: fid_mode={fid_mode}, marked {} root(s): {marked:?}",
+            marked.len()
+        );
+        for m in &mount_fds {
+            eprintln!(
+                "anything-watch:   mount fd {} root={:?} fsid={:02x?}",
+                m.fd, m.root, m.fsid
+            );
+        }
     }
 
     let parent = unsafe { libc::getppid() };
@@ -288,13 +302,18 @@ fn mark_mounts(
 /// Turns one parsed batch into protocol-v2 output lines (see module docs).
 fn batch_lines(buf: &[u8], mount_fds: &[MountFd], debug: bool) -> Vec<u8> {
     let handles = match parse_batch(buf) {
-        Parsed::Full => return FULL.to_vec(),
+        Parsed::Full => {
+            if debug {
+                eprintln!("anything-watch: batch of {} bytes needs a full rescan", buf.len());
+            }
+            return FULL.to_vec();
+        }
         Parsed::Handles(h) => h,
     };
     let mut out = Vec::new();
     let mut unresolved = 0;
     for h in &handles {
-        match resolve_handle(h, mount_fds) {
+        match resolve_handle(h, mount_fds, debug) {
             Some(path) => {
                 escape_path(&path, &mut out);
                 out.push(b'\n');
@@ -460,12 +479,12 @@ struct MountFd {
     fsid: [u8; 8],
 }
 
-/// Opens `root` for handle resolution and records its fsid. O_PATH fds are accepted by
-/// open_by_handle_at (the kernel only uses the fd's mount); statfs f_fsid is the id the
-/// kernel caches at mark time and reports in events.
+/// Opens `root` for handle resolution and records its fsid. Not O_PATH: open_by_handle_at
+/// takes its mount fd through fdget(), which rejects O_PATH files with EBADF (measured on
+/// 7.0). statfs f_fsid is the id the kernel caches at mark time and reports in events.
 fn open_mount_fd(root: &Path) -> Option<MountFd> {
     let c_root = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
-    let fd = unsafe { libc::open(c_root.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let fd = unsafe { libc::open(c_root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
     if fd < 0 {
         return None;
     }
@@ -496,7 +515,7 @@ fn open_mount_fd(root: &Path) -> Option<MountFd> {
 /// Resolves one directory handle to an absolute path under one of the watched roots,
 /// or None when no watched file system can open it (deleted directory, transient encode
 /// failure, unmounted file system, ...).
-fn resolve_handle(h: &DirHandle, mount_fds: &[MountFd]) -> Option<PathBuf> {
+fn resolve_handle(h: &DirHandle, mount_fds: &[MountFd], debug: bool) -> Option<PathBuf> {
     // The record's fsid pins the handle to its file system; prefer that mount's fd,
     // then try the rest (a missing fsid-map entry must not lose the event).
     let mut fds: Vec<RawFd> = mount_fds
@@ -524,6 +543,12 @@ fn resolve_handle(h: &DirHandle, mount_fds: &[MountFd]) -> Option<PathBuf> {
             )
         };
         if fd < 0 {
+            if debug {
+                eprintln!(
+                    "anything-watch:   open_by_handle_at(mfd={mfd}) -> {}",
+                    std::io::Error::last_os_error()
+                );
+            }
             continue;
         }
         let path = read_fd_path(fd);
@@ -534,6 +559,9 @@ fn resolve_handle(h: &DirHandle, mount_fds: &[MountFd]) -> Option<PathBuf> {
             // oddity, lands elsewhere — dropping it is safe, the periodic rescan covers).
             if mount_fds.iter().any(|m| under_root(&path, &m.root)) {
                 return Some(path);
+            }
+            if debug {
+                eprintln!("anything-watch:   {path:?} not under a watched root; dropping");
             }
         }
     }

@@ -87,12 +87,12 @@ pub fn start(shared: &Arc<Shared>, tx: &Sender<Msg>) -> Result<(), String> {
     let (shared_d, tx_d) = (shared.clone(), tx.clone());
     std::thread::spawn(move || accept_loop(listener, evt_tx, stop_accept));
     std::thread::spawn(move || debounce_loop(evt_rx, shared_d, tx_d, stop_debounce));
-    let child = std::process::Command::new("pkexec")
-        .arg(&helper)
-        .arg("--socket")
-        .arg(&sock)
-        .spawn()
-        .map_err(|e| format!("cannot run pkexec: {e}"))?;
+    let mut cmd = std::process::Command::new("pkexec");
+    cmd.arg(&helper).arg("--socket").arg(&sock);
+    if std::env::var_os("ANYTHING_WATCH_DEBUG").is_some() {
+        cmd.arg("--debug");
+    }
+    let child = cmd.spawn().map_err(|e| format!("cannot run pkexec: {e}"))?;
     let watcher = Arc::new(Watcher { stop: stop.clone(), child: Mutex::new(child) });
     *shared.watcher.lock().unwrap() = Some(watcher.clone());
     {
